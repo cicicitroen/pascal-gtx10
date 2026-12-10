@@ -1096,6 +1096,37 @@ impl View {
     }
 }
 
+/// `LARP_FG_TURN_RESET` (degrees, default off): when the camera's forward
+/// axis turns more than this between two of the title's frames, the
+/// generation is reset, so the generated frames show the title's picture
+/// instead of a warp whose motion is too large to fill (smeared blocks on a
+/// fast mouse flick at a low base rate).
+fn turned_too_far(earlier: &View, view: &View) -> bool {
+    static LIMIT: OnceLock<f32> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        let degrees = std::env::var("LARP_FG_TURN_RESET")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
+        if degrees > 0.0 {
+            tracing::info!("frame generation: reset when the camera turns more than {degrees} degrees a frame (LARP_FG_TURN_RESET)");
+        }
+        degrees
+    });
+    if limit <= 0.0 {
+        return false;
+    }
+    let (a, b) = (earlier.axes()[2], view.axes()[2]);
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() * (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt();
+    if !(len > 0.0) {
+        return false;
+    }
+    let cos = (dot / len).clamp(-1.0, 1.0);
+    cos.acos().to_degrees() > limit
+}
+
 /// A list of ours and its allocator, our fence's value behind its last
 /// run, and that run's marks for the card's time.
 struct OwnList {
@@ -2125,7 +2156,7 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || p.earlier.is_some_and(|e| turned_too_far(&e, &view));
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
