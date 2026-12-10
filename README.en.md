@@ -46,7 +46,8 @@ If you try another card, please report it in the repository's *Issues* (works or
    - language: **F**rench (default) or **E**nglish;
    - the game folder (the one with `game_scarlett_master.exe`): **open it in File Explorer and drag it into the black window**, then press Enter;
    - this game must be **original**, not modified by AMRIATO: its launcher changes `game_scarlett_master.exe` (it leaves the original as `.stock` next to it) and larp then refuses to run it. If you use AMRIATO, keep a separate copy of the game for larp;
-   - keyboard: **A**ZERTY (default in French) or **Q**WERTY (default in English).
+   - keyboard: **A**ZERTY (default in French) or **Q**WERTY (default in English);
+   - controls: **K**eyboard and mouse (default) or **G**amepad: with the gamepad, its buttons are shown on screen instead of keyboard keys.
 
    Answers are kept in `config-gtx10.cmd` (delete it to be asked again).
 4. First launch: larp compiles about 60,000 pipelines for your card (counter at the top of the screen; **30 min to 2.5 hours**, once, and again after a driver update); then press Enter on the profile screen. In-game hitches go away once the scenery has been seen.
@@ -54,7 +55,7 @@ If you try another card, please report it in the repository's *Issues* (works or
 
 **Updating from an earlier pack version**: rename the old folder (`C:\Larp` → `C:\Larp-old`), do steps 1 and 2 again with the new zips, then copy `data\` (saves and settings), `config-gtx10.cmd` and `ambient-live.txt` from the old folder. If the larp version changed, the pipelines are compiled once more. On **Windows 10**, v1.0 did not start or crashed when entering the game (“a host command list did not close”): fixed since v1.1 (tested with larp’s Agility SDK, not yet confirmed by a player on Windows 10). If you set `LARP_D3D12_DEBUG=1` as a workaround, remove it: it costs fps.
 
-PlayStation pads (DualShock 4 / DualSense): add `SDL3.dll` ([SDL 3](https://github.com/libsdl-org/SDL/releases), zlib license) to `bin\`. Xbox pads and keyboard/mouse: nothing to do.
+**Gamepad**: answer **G** to the "Controls" question; already set up, put `set "GTX10_MANETTE=1"` in `config-gtx10.cmd` (setups made before lack the line: add it). The pad's buttons are then shown on screen (Xbox, or PlayStation with `SDL3.dll`); the keyboard still works. PlayStation pads (DualShock 4 / DualSense): add `SDL3.dll` ([SDL 3](https://github.com/libsdl-org/SDL/releases), zlib license) to `bin\`. Xbox pads: nothing else to do.
 
 **In game**: `F10` larp menu (then `F6` to give the mouse back to the game), `F9` performance panel. Lighting is tuned live in `ambient-live.txt` (see [docs/REGLAGES.md](docs/REGLAGES.md), French).
 

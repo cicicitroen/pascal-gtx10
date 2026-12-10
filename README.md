@@ -46,7 +46,8 @@ Si tu essaies une autre carte, dis-le dans les *Issues* du dépôt (marche ou pa
    - langue : **F**rançais (défaut) ou **E**nglish ;
    - dossier du jeu (celui qui contient `game_scarlett_master.exe`) : **ouvre-le dans l'Explorateur et fais-le glisser dans la fenêtre noire**, puis Entrée ;
    - ce jeu doit être **d'origine**, pas modifié par AMRIATO : son lanceur change `game_scarlett_master.exe` (il laisse l'original en `.stock` à côté) et larp refuse alors de le lancer. Si tu utilises AMRIATO, garde une copie du jeu à part pour larp ;
-   - clavier : **A**ZERTY (défaut en français) ou **Q**WERTY (défaut en anglais).
+   - clavier : **A**ZERTY (défaut en français) ou **Q**WERTY (défaut en anglais) ;
+   - commandes : **C**lavier-souris (défaut) ou **M**anette : avec la manette, ses boutons s'affichent à l'écran au lieu des touches du clavier.
 
    Réponses gardées dans `config-gtx10.cmd` (le supprimer pour reposer les questions).
 4. Premier lancement : larp compile environ 60 000 pipelines pour ta carte (compteur en haut de l'écran ; **de 30 min à 2 h 30**, une seule fois, puis après chaque mise à jour du pilote), puis écran « Sélecteur de profil » → Entrée. Les gels en jeu disparaissent une fois les décors vus.
@@ -54,7 +55,7 @@ Si tu essaies une autre carte, dis-le dans les *Issues* du dépôt (marche ou pa
 
 **Mise à jour depuis une version précédente du pack** : renommer l'ancien dossier (`C:\Larp` → `C:\Larp-old`), refaire les étapes 1 et 2 avec les nouveaux zips, puis recopier de l'ancien dossier `data\` (sauvegardes et réglages), `config-gtx10.cmd` et `ambient-live.txt`. Si la version de larp a changé, les pipelines sont recompilés une fois. Sous **Windows 10**, la v1.0 ne démarrait pas ou plantait à l’entrée en jeu (« a host command list did not close ») : corrigé depuis la v1.1 (testé avec l’Agility SDK de larp, pas encore confirmé par un joueur sous Windows 10). Si vous aviez mis `LARP_D3D12_DEBUG=1` pour contourner, retirez-le : il coûte des img/s.
 
-Manette PlayStation (DualShock 4 / DualSense) : ajouter `SDL3.dll` ([SDL 3](https://github.com/libsdl-org/SDL/releases), licence zlib) dans `bin\`. Manette Xbox et clavier/souris : rien à faire.
+**Manette** : répondre **M** à la question « Commandes » ; déjà configuré, mettre `set "GTX10_MANETTE=1"` dans `config-gtx10.cmd` (la ligne manque dans les configurations faites avant : l'ajouter). Les boutons de la manette s'affichent alors à l'écran (Xbox, ou PlayStation avec `SDL3.dll`) ; le clavier marche toujours. Manette PlayStation (DualShock 4 / DualSense) : ajouter `SDL3.dll` ([SDL 3](https://github.com/libsdl-org/SDL/releases), licence zlib) dans `bin\`. Manette Xbox : rien d'autre à faire.
 
 **En jeu** : `F10` menu de larp (puis `F6` pour rendre la souris au jeu), `F9` panneau de performance. La lumière se règle sans relancer dans `ambient-live.txt` : voir [docs/REGLAGES.md](docs/REGLAGES.md).
 

@@ -51,10 +51,11 @@ Check: `C:\Larp` now contains **`Jouer-GTX10.cmd`**.
 
 1. Open `C:\Larp` and double-click **`Jouer-GTX10.cmd`** ("Jouer" means "Play").
    If a blue window says "Windows protected your PC": click **More info**, then **Run anyway**. The pack is not signed, hence the warning.
-2. A black window asks three questions:
+2. A black window asks four questions:
    - **Language**: press `E` (English) or `F` (French).
    - **Game folder**: open your game's folder in File Explorer, **drag it into the black window**, then press `Enter`. You can also type its path.
    - **Keyboard**: `Q` for an English keyboard (QWERTY), `A` for a French one (AZERTY).
+   - **Controls**: `K` to play with keyboard and mouse, `G` to play with a gamepad (its buttons are then shown on screen).
 3. The game opens. At the top of the screen a counter shows the pipelines being compiled, up to about **60,000**.
    **Let it run**: from 30 minutes to 2.5 hours, only once. Don't close anything. You can use the PC for light things, but don't start another game.
 4. When the counter is gone, press `Enter` on the **profile** screen. The game starts.
@@ -90,6 +91,10 @@ The game keys (move, aim...) are in the [README](README.en.md#keys-keyboard--mou
 - **Your antivirus blocks `larp.exe` or `d3d12.dll`**: larp hooks into the game, which some antivirus programs dislike. If you took the files from the two pages in step 1, allow the `C:\Larp` folder in your antivirus.
 - **The game crashes after a few minutes (`DEVICE_HUNG`, `0x887A0006`)**: start it again. If it comes back, open a command window in `C:\Larp`, run `Jouer-GTX10.cmd dred` (slower, but the log names what crashed) and attach that log to an *Issue*.
 - **You updated the NVIDIA driver**: the counter comes back on the next launch. That is normal.
+- **You play with a gamepad but the screen shows keyboard keys**:
+  1. right-click `C:\Larp\config-gtx10.cmd` → **Edit**;
+  2. replace `GTX10_MANETTE=0` with `GTX10_MANETTE=1`. If the line is missing (pack installed before), add at the end: `set "GTX10_MANETTE=1"`;
+  3. save and run again. The pad's buttons are shown; the keyboard still works.
 - **PlayStation pad**: add `SDL3.dll` ([SDL 3](https://github.com/libsdl-org/SDL/releases)) to `C:\Larp\bin`. An Xbox pad works as is.
 
 To report a problem: open an *Issue* on the pack's page, with your graphics card and what you see. You can attach the latest file from the `C:\Larp\logs` folder (it contains your PC's paths).

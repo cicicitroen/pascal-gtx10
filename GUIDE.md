@@ -51,10 +51,11 @@ Vérifie : `C:\Larp` contient maintenant **`Jouer-GTX10.cmd`**.
 
 1. Ouvre `C:\Larp` et double-clique sur **`Jouer-GTX10.cmd`**.
    Si une fenêtre bleue dit « Windows a protégé votre ordinateur » : clique sur **Informations complémentaires**, puis **Exécuter quand même**. Le pack n'est pas signé, d'où cet avertissement.
-2. Une fenêtre noire pose trois questions :
+2. Une fenêtre noire pose quatre questions :
    - **Langue** : appuie sur `F` (français) ou `E` (anglais).
    - **Dossier du jeu** : ouvre le dossier de ton jeu dans l'Explorateur, **fais-le glisser dans la fenêtre noire**, puis appuie sur `Entrée`. Tu peux aussi taper son chemin.
    - **Clavier** : `A` pour un clavier français (AZERTY), `Q` pour un clavier anglais (QWERTY).
+   - **Commandes** : `C` pour jouer au clavier et à la souris, `M` pour jouer à la manette (ses boutons s'affichent alors à l'écran).
 3. Le jeu s'ouvre. En haut de l'écran, un compteur affiche **« Compilation des pipelines 1234 / 60616 »**.
    **Laisse faire** : de 30 minutes à 2 h 30, une seule fois. Ne ferme rien. Tu peux utiliser le PC pour autre chose de léger, mais ne lance pas d'autre jeu.
 4. Quand le compteur a disparu, appuie sur `Entrée` à l'écran **« Sélecteur de profil »**. Le jeu démarre.
@@ -90,6 +91,10 @@ Les touches du jeu (se déplacer, viser...) sont dans le [README](README.md#touc
 - **Ton antivirus bloque `larp.exe` ou `d3d12.dll`** : larp se greffe sur le jeu, ce que certains antivirus n'aiment pas. Si tu as bien pris les fichiers sur les deux pages de l'étape 1, autorise le dossier `C:\Larp` dans ton antivirus.
 - **Le jeu plante après quelques minutes (`DEVICE_HUNG`, `0x887A0006`)** : relance. Si ça revient, ouvre une fenêtre de commande dans `C:\Larp`, lance `Jouer-GTX10.cmd dred` (plus lent, mais le log nomme ce qui a planté) et joins ce log dans une *Issue*.
 - **Tu as mis à jour le pilote NVIDIA** : le compteur revient au lancement suivant. C'est normal.
+- **Tu joues à la manette mais l'écran montre les touches du clavier** :
+  1. clic droit sur `C:\Larp\config-gtx10.cmd` → **Modifier** ;
+  2. remplace `GTX10_MANETTE=0` par `GTX10_MANETTE=1`. Si la ligne n'existe pas (pack installé avant), ajoute à la fin : `set "GTX10_MANETTE=1"` ;
+  3. enregistre et relance. Les boutons de la manette s'affichent ; le clavier marche toujours.
 - **Manette PlayStation** : ajoute `SDL3.dll` ([SDL 3](https://github.com/libsdl-org/SDL/releases)) dans `C:\Larp\bin`. Une manette Xbox marche directement.
 
 Pour signaler un problème : ouvre une *Issue* sur la page du pack, avec ta carte graphique et ce que tu vois. Tu peux joindre le dernier fichier du dossier `C:\Larp\logs` (il contient les chemins de ton PC).

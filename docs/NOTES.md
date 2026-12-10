@@ -48,7 +48,7 @@ Tout a été mesuré sur une GTX 1080 8 Go, larp 1.2.3, sortie 1920x1080, rendu 
 
 ## À faire (lanceur)
 
-- **Choix « manette » au premier lancement** (issue #9) : à côté d'AZERTY / QWERTY ; avec la manette, ne pas poser `LARP_CONTROLS=mnk`, `LARP_CONTROLS_INI`, `LARP_PROMPTS=keys`, `LARP_MOUSE_CAMERA=direct`, `LARP_KEYBOARD_DRIVING=1`. Règle aussi les touches PC affichées avec une manette PS5 (issue #8). À tester en jeu avec une manette.
+- **Choix « manette » au premier lancement** (issue #9) : **fait** (10/12). Question « Commandes » après le clavier, `GTX10_MANETTE` dans `config-gtx10.cmd` ; à 1 : `LARP_CONTROLS=pad` et `LARP_PROMPTS=auto` (boutons Xbox, ou PlayStation si une DualSense/DS4 est branchée, issue #8). Les réglages clavier (`LARP_CONTROLS_INI`, `LARP_MOUSE_CAMERA`, `LARP_KEYBOARD_DRIVING`) restent posés : essayé en jeu avec une manette Xbox (`pad` + boutons Xbox), boutons justes et manette sans défaut. Sans la ligne (anciennes configurations) : clavier comme avant. Manette PlayStation non essayée.
 
 ## Comparatif avec darner-nomesh-patch (8/12)
 

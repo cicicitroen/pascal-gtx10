@@ -2,7 +2,7 @@
 setlocal
 title larp - pack GTX10 (cartes GTX 10 / Pascal)
 rem Lanceur du pack GTX10. A placer dans le dossier Larp (a cote de bin\).
-rem Premier lancement : demande le dossier du jeu, le clavier (AZERTY / QWERTY) et la langue (FR / EN),
+rem Premier lancement : demande le dossier du jeu, le clavier (AZERTY / QWERTY), clavier-souris ou manette et la langue (FR / EN),
 rem puis les garde dans config-gtx10.cmd (a modifier a la main ou a supprimer pour reposer les questions).
 rem "precompile" en argument : compile seulement les pipelines deja vus puis quitte.
 rem "dred" en argument : diagnostic de plantage GPU (log plus detaille, ~25 %% d'img/s en moins).
@@ -31,10 +31,17 @@ rem Carte : une partie de son nom (GTX 10 par defaut ; "1080", "1070"... si deux
 set "LARP_ADAPTER=%GTX10_CARTE%"
 rem Langue de larp (menu F10, panneau, messages) : fr ou en.
 set "LARP_LANGUAGE=%GTX10_LANGUE%"
+rem Commandes : GTX10_MANETTE=1 dans config-gtx10.cmd = manette, ses boutons affiches a l'ecran (Xbox, ou
+rem PlayStation avec SDL3.dll) ; sinon clavier-souris et touches du clavier affichees. Le clavier marche dans les deux cas.
+if "%GTX10_MANETTE%"=="1" (
+  set "LARP_CONTROLS=pad"
+  set "LARP_PROMPTS=auto"
+) else (
+  set "LARP_CONTROLS=mnk"
+  set "LARP_PROMPTS=keys"
+)
 rem Clavier : controls-azerty.ini (ZQSD) ou controls-qwerty.ini (WASD).
-set "LARP_CONTROLS=mnk"
 set "LARP_CONTROLS_INI=%LARP_ROOT%\controls-%GTX10_CLAVIER%.ini"
-set "LARP_PROMPTS=keys"
 set "LARP_MOUSE_CAMERA=direct"
 set "LARP_KEYBOARD_DRIVING=1"
 set "LARP_VEHICLE_AUTO_CENTER=0"
@@ -126,6 +133,8 @@ if "%LANGUE%"=="en" (
   set "Q_PAS=game_scarlett_master.exe not found in"
   set "Q_CLAVIER=Keyboard: [A]ZERTY, [Q]WERTY - QWERTY in 15 s"
   set "Q_DEF=Q"
+  set "Q_MANETTE=Controls: [K]eyboard and mouse, [G]amepad - keyboard in 15 s"
+  set "Q_TOUCHES=KG"
   set "Q_FAIT=Setup saved in config-gtx10.cmd - delete it to answer again."
 ) else (
   set "Q_JEU=Dossier du jeu, celui qui contient game_scarlett_master.exe - tu peux le glisser ici : "
@@ -133,6 +142,8 @@ if "%LANGUE%"=="en" (
   set "Q_PAS=game_scarlett_master.exe introuvable dans"
   set "Q_CLAVIER=Clavier : [A]ZERTY, [Q]WERTY - AZERTY dans 15 s"
   set "Q_DEF=A"
+  set "Q_MANETTE=Commandes : [C]lavier-souris, [M]anette - clavier dans 15 s"
+  set "Q_TOUCHES=CM"
   set "Q_FAIT=Configuration gardee dans config-gtx10.cmd - le supprimer pour reposer les questions."
 )
 echo.
@@ -145,10 +156,15 @@ if not exist "%JEU%\game_scarlett_master.exe" ( echo %Q_PAS% "%JEU%" & pause & e
 echo.
 choice /c AQ /t 15 /d %Q_DEF% /m "%Q_CLAVIER%"
 if errorlevel 2 ( set "CLAVIER=qwerty" ) else ( set "CLAVIER=azerty" )
+echo.
+choice /c %Q_TOUCHES% /t 15 /d %Q_TOUCHES:~0,1% /m "%Q_MANETTE%"
+if errorlevel 2 ( set "MANETTE=1" ) else ( set "MANETTE=0" )
 > "%LARP_ROOT%\config-gtx10.cmd" (
   echo rem Configuration du pack GTX10 ^(supprimer ce fichier pour reposer les questions^).
   echo set "GTX10_JEU=%JEU%"
   echo set "GTX10_CLAVIER=%CLAVIER%"
+  echo rem Manette : 1 = boutons de la manette a l'ecran, 0 = touches du clavier / gamepad: 1 = pad buttons on screen, 0 = keyboard keys
+  echo set "GTX10_MANETTE=%MANETTE%"
   echo set "GTX10_LANGUE=%LANGUE%"
   echo set "GTX10_CARTE=GTX 10"
   echo rem Threads de compilation au premier lancement : 2 si celui-ci plante / 2 if the first start crashes.

@@ -18,7 +18,8 @@ Installation (guide pas a pas : GUIDE.md sur la page du pack)
    - le dossier du jeu (celui qui contient game_scarlett_master.exe) : l'ouvrir dans l'Explorateur et le
      faire glisser dans la fenetre noire, puis Entree. Le jeu doit etre d'origine, pas modifie par AMRIATO
      (son lanceur change l'exe et laisse l'original en .stock) : sinon larp le refuse ;
-   - le clavier : A = AZERTY, Q = QWERTY.
+   - le clavier : A = AZERTY, Q = QWERTY ;
+   - les commandes : C = clavier-souris, M = manette (ses boutons a l'ecran).
    Reponses gardees dans config-gtx10.cmd (le supprimer pour reposer les questions).
 
 Premier lancement
@@ -28,7 +29,8 @@ Premier lancement
   GTX10_THREADS_MENU=2 dans config-gtx10.cmd et relancer (ce qui est compile est garde).
 - Les gels de quelques secondes en jeu disparaissent une fois les decors vus une fois.
 - Rien du jeu n'est fourni ni modifie.
-- Manette PlayStation : ajouter SDL3.dll (SDL 3) dans bin\. Manette Xbox : rien a faire.
+- Manette : GTX10_MANETTE=1 dans config-gtx10.cmd (ligne a ajouter si elle manque) = boutons de la manette
+  a l'ecran. Manette PlayStation : ajouter SDL3.dll (SDL 3) dans bin\. Manette Xbox : rien d'autre a faire.
 
 En jeu
 - F10 : menu de larp (graphismes, echelle de rendu, langue, commandes). Apres F10, appuyer sur F6 pour
