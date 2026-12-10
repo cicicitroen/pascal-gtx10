@@ -55,6 +55,8 @@ rem Upscaler FSR 3.1 d'AMD (bin\fsr) a la place du FSR4 du jeu (image noire). Ec
 set "LARP_FSR_PATH=%LARP_ROOT%\bin\fsr"
 set "LARP_UPSCALER=fsr"
 set "LARP_SHARPENING=0.5"
+rem Nettete de FSR (off, 0.1 a 1 ; 0.5 ici) : GTX10_NETTETE=0.2 dans config-gtx10.cmd pour une image plus douce.
+if defined GTX10_NETTETE set "LARP_SHARPENING=%GTX10_NETTETE%"
 rem Runtime D3D12 : l'Agility SDK 1.620 du zip larp (bin\D3D12), indispensable sous Windows 10 (son runtime n'a pas les
 rem barrieres "enhanced"). Le plantage "a host command list did not close" qu'il donnait venait de meshemu (listes non
 rem accrochees : DispatchMesh partait au pilote), corrige dans le d3d12.dll du pack v1.1. LARP_AGILITY=0 reprend le
