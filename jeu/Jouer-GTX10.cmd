@@ -74,6 +74,9 @@ set "LARP_ASYNC_MESH=20"
 rem Ombres lointaines du soleil (2 cascades sur 4) sans les objets mesh : +3 %% d'img/s, ombres plus courtes au loin.
 rem Coupe par defaut ; GTX10_OMBRES=far dans config-gtx10.cmd pour l'activer.
 set "LARP_SKIP_SHADOW_MESH=%GTX10_OMBRES%"
+rem Generation d'images : un tour de camera de plus de 8 degres entre deux vraies images montre la vraie image
+rem au lieu d'une image generee deformee (blocs etires sur un coup de souris rapide). Sans effet sans generation.
+set "LARP_FG_TURN_RESET=8"
 if /i "%~1"=="precompile" set "LARP_PRELOAD=1"
 if /i "%~1"=="dred" set "LARP_D3D12_DRED=1"
 rem Lumiere indirecte de substitution (sans RT materiel, les interieurs seraient noirs). Reglages en direct dans
