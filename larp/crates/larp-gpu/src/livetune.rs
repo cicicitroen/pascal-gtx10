@@ -15,6 +15,11 @@ pub(crate) fn set_live(key: &str, value: &str) {
             mips_trim_once_cell().store(on, Ordering::Relaxed);
             tracing::info!(on, "mips store checked once a title frame instead of once a submission: updated live");
         }
+        "scratchreuse" => {
+            let on = value != "0";
+            scratch_reuse_cell().store(on, Ordering::Relaxed);
+            tracing::info!(on, "a draw's table views and kinds in buffers kept from one draw to the next: updated live");
+        }
         "tilesbarrier" => {
             let on = value != "0";
             tiles_barrier_cell().store(on, Ordering::Relaxed);
@@ -45,6 +50,19 @@ fn mips_trim_once_cell() -> &'static AtomicBool {
 /// PR #3035): off unless `LARP_MIPS_TRIM_ONCE=1`, or `mipsonce=1` live.
 pub(crate) fn mips_trim_once() -> bool {
     mips_trim_once_cell().load(Ordering::Relaxed)
+}
+
+fn scratch_reuse_cell() -> &'static AtomicBool {
+    static ON: OnceLock<AtomicBool> = OnceLock::new();
+    off_by_default(&ON, "LARP_SCRATCH_REUSE", "a draw's table views and kinds in buffers kept from one draw to the next")
+}
+
+/// Whether `crate::draw`'s `stage_lists` keeps the buffers of a table's
+/// views and their kinds from one table and one draw to the next
+/// (larpcity/larp PR #2606) instead of making them anew: off unless
+/// `LARP_SCRATCH_REUSE=1`, or `scratchreuse=1` live.
+pub(crate) fn scratch_reuse() -> bool {
+    scratch_reuse_cell().load(Ordering::Relaxed)
 }
 
 fn tiles_barrier_cell() -> &'static AtomicBool {
