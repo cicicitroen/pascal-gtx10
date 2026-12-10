@@ -1327,7 +1327,9 @@ fn voice_log(xma: &Xma) {
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
+/// `LARP_XMA_PRIORITY=<-2..2>` (not given: highest, 2, as VODKA 0.5.1
+/// gives its audio decoding threads; larp's default was above normal, 1;
+/// `xmaprio=` in `LARP_AMBIENT_LIVE` changes it while the title runs). The GPU's
 /// helper and submission threads run above normal too
 /// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
 /// threads starved the decoder: a voice's output ring ran dry under a
@@ -1343,7 +1345,7 @@ fn wake_decoder() {
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
+            .map_or(2, |p| p.clamp(-2, 2));
         tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
@@ -1356,7 +1358,19 @@ fn wake_decoder() {
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                 }
                 let mut busy = Vec::new();
+                let mut running = priority;
                 loop {
+                    // `xmaprio=` live: the thread's priority changed between passes.
+                    #[cfg(windows)]
+                    if let Some(asked) = larp_gpu::livetune::xma_priority()
+                        && asked != running
+                    {
+                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), asked) };
+                        tracing::info!(priority = asked, "XMA decoder: thread priority changed");
+                        running = asked;
+                    }
                     DIRTY.store(false, Ordering::SeqCst);
                     #[cfg(feature = "diagnostics")]
                     voice_log(&xma());

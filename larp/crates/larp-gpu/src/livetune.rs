@@ -5,7 +5,7 @@
 //! one session, without a restart.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 /// Starts the `LARP_AMBIENT_LIVE` reader if it is not running yet (it
 /// starts with the first draws otherwise).
@@ -21,6 +21,13 @@ pub(crate) fn set_live(key: &str, value: &str) {
             crate::fence::title_wait_cell().store(on, Ordering::Relaxed);
             tracing::info!(on, "title fence wait on the value (WaitOnAddress): updated live");
         }
+        "xmaprio" => match value.parse::<i32>() {
+            Ok(p) => {
+                XMA_PRIORITY.store(p.clamp(-2, 2), Ordering::Relaxed);
+                tracing::info!(priority = p.clamp(-2, 2), "XMA decoder priority: updated live");
+            }
+            Err(_) => tracing::warn!(key, value, "not a priority from -2 to 2, not used"),
+        },
         "xmalead" | "xmahold" => {
             let Ok(ms) = value.parse::<u32>() else {
                 tracing::warn!(key, value, "not a number of milliseconds, not used");
@@ -32,6 +39,16 @@ pub(crate) fn set_live(key: &str, value: &str) {
         }
         _ => {}
     }
+}
+
+/// The XMA decoder's priority asked live (`xmaprio=`), -2 to 2; none
+/// (`i32::MIN`) until a line gives one.
+static XMA_PRIORITY: AtomicI32 = AtomicI32::new(i32::MIN);
+
+/// The XMA decoder thread's priority given by `xmaprio=` in the live file,
+/// if a line gave one (`larp_hle`'s audio; at start `LARP_XMA_PRIORITY`).
+pub fn xma_priority() -> Option<i32> {
+    Some(XMA_PRIORITY.load(Ordering::Relaxed)).filter(|&p| p != i32::MIN)
 }
 
 const LEAD_MOST: u32 = 500;
