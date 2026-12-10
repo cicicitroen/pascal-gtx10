@@ -1259,6 +1259,16 @@ impl AudioMixUnlock {
 /// 4. `ISpatialAudioClient::IsAudioObjectFormatSupported`
 /// 5. `ISpatialAudioClient::ActivateSpatialAudioStream`
 ///
+/// The title's fence wait `(fence, value, comparison, mode)`, which spins on
+/// the fence's value in memory, and the offset in the image of its default
+/// comparison (larpcity/larp#4477, as taken into VODKA 0.5.0;
+/// `apps/larp` `hooks.rs` `fence_wait`).
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    pub default_compare: usize,
+}
+
 /// When `*force_stereo` (`title+0x9AE_A534`, `u8`, read at `0x1E7_F739` and
 /// `0x1E7_F760`) is non-zero, the initializer forces stereo format selection.
 /// Detoured by `larp_hle::spatial_fallback` to diagnose COM failures and fall
@@ -1378,10 +1388,20 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    pub fence_wait: Option<FenceWait>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            // Eight pushes, `sub rsp, 58h`.
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {

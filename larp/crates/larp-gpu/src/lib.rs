@@ -79,6 +79,7 @@ mod draw;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
+pub mod livetune;
 pub mod frame;
 mod finals;
 pub mod cardzones;

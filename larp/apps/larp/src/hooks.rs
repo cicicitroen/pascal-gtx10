@@ -4,6 +4,144 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static FENCE_WAIT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts of the title's fence waits (`fence_wait_detour`), for the log.
+mod fence_waits {
+    use std::sync::atomic::AtomicU64;
+    pub(super) static FAST: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SPIN: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WOKEN: AtomicU64 = AtomicU64::new(0);
+    pub(super) static TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+    pub(super) static TITLES: AtomicU64 = AtomicU64::new(0);
+}
+
+/// Detours the title's fence wait in the image at `base`, which spins on
+/// the fence's value, so that it sleeps on the value instead
+/// (`WaitOnAddress`, woken by `larp_gpu::fence`'s signal): larpcity/larp#4477
+/// as VODKA 0.5.0 took it (`apps/larp/src/hooks.rs`), with the 25 ms safety
+/// timeout of VODKA 0.5.1 (larpcity #5602). Placed always on a known build;
+/// `LARP_OPT_FENCE_WAIT=0`, or `fencewait=0` in `LARP_AMBIENT_LIVE` at any
+/// time, sends every wait to the title's own (`larp_gpu::fence::title_wait_on`).
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: none for this build (fence wait)");
+        return;
+    };
+    FENCE_WAIT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known, and the title
+    // has not started yet.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG)
+    } {
+        Ok(()) => tracing::info!(on = larp_gpu::fence::title_wait_on(), "hook: title fence wait (WaitOnAddress)"),
+        Err(error) => tracing::warn!(%error, "hook: title fence wait not placed"),
+    }
+}
+
+#[repr(C)]
+struct FenceWaitDesc {
+    context: usize,
+    compare: usize,
+}
+
+/// `LARP_FENCE_WAIT_MS` (1 to 1000, default 25): the longest sleep on the
+/// value before it is read again, a safety net should a wake be missed.
+fn fence_wait_timeout_ms() -> u32 {
+    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_FENCE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(25, |ms| ms.clamp(1, 1000))
+    })
+}
+
+/// The title's test of a fence value against the one waited for.
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(fence: *const std::ffi::c_void, expected: u64, desc: *const FenceWaitDesc, mode: u8) {
+    use fence_waits::*;
+    let title = || {
+        TITLES.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const std::ffi::c_void, u64, *const FenceWaitDesc, u8);
+        // SAFETY: what the detour saved, with this signature.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(fence, expected, desc, mode);
+    };
+    if fence.is_null() || desc.is_null() || !larp_gpu::fence::title_wait_on() {
+        return title();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != FENCE_WAIT_COMPARE.load(Ordering::Relaxed) {
+        return title();
+    }
+    type Address = extern "system" fn(*const std::ffi::c_void) -> u64;
+    // SAFETY: a fence's method at 0x60 gives the address of its value
+    // (`larp_gpu::fence`'s `gpu_address`).
+    let address: Address = unsafe {
+        let vtable = *fence.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let at = address(fence);
+    if at == 0 || at & 7 != 0 {
+        return title();
+    }
+    // SAFETY: the fence's aligned value, alive throughout the call.
+    let value = unsafe { &*(at as *const std::sync::atomic::AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return title();
+    }
+    if fence_reached(observed, expected) {
+        FAST.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return title();
+        }
+        if fence_reached(observed, expected) {
+            SPIN.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: an aligned live qword, and a local one to compare.
+        let woken = unsafe {
+            larp_gpu::fence::wait_on_address(at as *const std::ffi::c_void, (&raw const observed).cast(), 8, fence_wait_timeout_ms())
+        };
+        if !woken {
+            TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+        }
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return title();
+        }
+        if fence_reached(observed, expected) {
+            let hits = WOKEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || hits.is_power_of_two() && hits >= 64 || hits % 16_384 == 0 {
+                tracing::info!(
+                    fast = FAST.load(Ordering::Relaxed),
+                    spin = SPIN.load(Ordering::Relaxed),
+                    slept = hits,
+                    timed_out = TIMED_OUT.load(Ordering::Relaxed),
+                    title = TITLES.load(Ordering::Relaxed),
+                    "title fence waits (timed_out: sleeps that reached the safety timeout)"
+                );
+            }
+            return;
+        }
+    }
+}
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`larp_game::hooks::Hooks::constant_alignments`): a table's
