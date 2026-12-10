@@ -5,7 +5,7 @@
 //! one session, without a restart.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 /// Starts the `LARP_AMBIENT_LIVE` reader if it is not running yet (it
 /// starts with the first draws otherwise).
@@ -20,6 +20,11 @@ pub(crate) fn set_live(key: &str, value: &str) {
             let on = value != "0";
             crate::fence::title_wait_cell().store(on, Ordering::Relaxed);
             tracing::info!(on, "title fence wait on the value (WaitOnAddress): updated live");
+        }
+        "xmapool" => {
+            let on = value != "0";
+            xma_pool_cell().store(on, Ordering::Relaxed);
+            tracing::info!(on, "XMA voices' buffers reused: updated live");
         }
         "xmaprio" => match value.parse::<i32>() {
             Ok(p) => {
@@ -39,6 +44,17 @@ pub(crate) fn set_live(key: &str, value: &str) {
         }
         _ => {}
     }
+}
+
+fn xma_pool_cell() -> &'static AtomicBool {
+    static ON: OnceLock<AtomicBool> = OnceLock::new();
+    ON.get_or_init(|| AtomicBool::new(!std::env::var("LARP_XMA_POOL").is_ok_and(|v| v.trim() == "0")))
+}
+
+/// Whether a disabled XMA voice's buffers go to the next voice enabled
+/// (`larp_hle`'s audio): on unless `LARP_XMA_POOL=0`, or `xmapool=0` live.
+pub fn xma_pool_on() -> bool {
+    xma_pool_cell().load(Ordering::Relaxed)
 }
 
 /// The XMA decoder's priority asked live (`xmaprio=`), -2 to 2; none

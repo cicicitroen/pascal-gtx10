@@ -660,6 +660,48 @@ struct Voice {
     trace: Trace,
 }
 
+impl Voice {
+    /// Its sample and frame buffers, emptied, for another voice.
+    fn into_buffers(self) -> VoiceBuffers {
+        let Voice { mut pcm, mut scratch, mut frame_buf, .. } = self;
+        pcm.clear();
+        scratch.clear();
+        frame_buf.clear();
+        (pcm, scratch, frame_buf)
+    }
+}
+
+type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
+
+/// Buffers of voices disabled, for the next voices enabled: a burst of new
+/// sounds then allocates nothing (VODKA's `BUFFERS`, from GIMZZY's audio
+/// suite). `LARP_XMA_POOL=0`, or `xmapool=0` live, turns it off.
+static SPARE_BUFFERS: Mutex<Vec<VoiceBuffers>> = Mutex::new(Vec::new());
+const SPARE_MOST: usize = 256;
+
+fn take_buffers(channels: usize) -> VoiceBuffers {
+    if larp_gpu::livetune::xma_pool_on()
+        && let Some(buffers) = lock(&SPARE_BUFFERS).pop()
+    {
+        return buffers;
+    }
+    (
+        VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
+        Vec::with_capacity(xma::FRAME_SAMPLES * channels),
+        Vec::with_capacity(xma::PACKET_BYTES),
+    )
+}
+
+fn give_buffers(buffers: VoiceBuffers) {
+    if !larp_gpu::livetune::xma_pool_on() {
+        return;
+    }
+    let mut spare = lock(&SPARE_BUFFERS);
+    if spare.len() < SPARE_MOST {
+        spare.push(buffers);
+    }
+}
+
 const SLOT_INACTIVE: u8 = 0;
 const SLOT_ACTIVE: u8 = 1;
 const SLOT_DRAINED: u8 = 2;
@@ -858,11 +900,12 @@ impl Xma {
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
+        let (pcm, scratch, frame_buf) = voice.take().map_or_else(|| take_buffers(channels), Voice::into_buffers);
         *voice = Some(Voice {
             decoder,
-            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
-            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
-            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            pcm,
+            scratch,
+            frame_buf,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             dry_since: None,
@@ -910,6 +953,7 @@ impl Xma {
             input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        give_buffers(voice.into_buffers());
     }
 
     /// Moves the title's read block on, which frees output space.
