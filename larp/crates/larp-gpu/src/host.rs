@@ -5033,6 +5033,11 @@ struct Deferred {
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
+    /// Host pipelines (`ID3D12PipelineState`) bound on this list, for
+    /// [`HostList::keep_pipeline`]: kept apart from `kept_ids` so that an
+    /// earlier [`HostList::keep`] cannot hide a pipeline from
+    /// [`HostList::used_pipeline`] (larpcity/larp PR #2416).
+    bound_pipelines: FastSet<usize>,
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
@@ -5113,6 +5118,7 @@ impl Deferred {
             upload_bytes,
             kept,
             kept_ids,
+            bound_pipelines,
             copies_held,
             held,
             refreshed,
@@ -5140,6 +5146,7 @@ impl Deferred {
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
+        bound_pipelines.reuse();
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
@@ -13543,6 +13550,28 @@ impl HostList {
         {
             deferred.kept.push(object);
         }
+    }
+
+    /// Keeps `pso` and `root` alive until the list is reset, under one lock
+    /// of `deferred`, and says whether `pso` is bound on this list for the
+    /// first time since its reset (then the caller names it with
+    /// [`HostList::used_pipeline`]). From larpcity/larp PR #2416, for
+    /// `crate::draw`'s bind with `crate::livetune::one_lock_bind`.
+    pub(crate) fn keep_pipeline(&self, pso: &impl Interface, root: &impl Interface) -> bool {
+        let pso_id = pso.as_raw() as usize;
+        let root_id = root.as_raw() as usize;
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(pso_id)
+            && let Ok(object) = pso.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+        if deferred.kept_ids.insert(root_id)
+            && let Ok(object) = root.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+        deferred.bound_pipelines.insert(pso_id)
     }
 
     #[cfg(test)]
