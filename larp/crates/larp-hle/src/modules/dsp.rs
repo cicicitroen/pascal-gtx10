@@ -215,6 +215,10 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                         };
                         // SAFETY: this thread's own pseudo handle.
                         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        // As the title's sound thread it takes over from: a decaying
+                        // reverberation tail never takes the slow path for denormals
+                        // (`LARP_DENORMALS=keep`: kept).
+                        super::placement::console_float_mode();
                         while let Ok(job) = rx.recv() {
                             run(job);
                         }

@@ -246,6 +246,9 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .name(format!("larp-apu-{i}"))
                     .spawn(move || {
                         raise_priority();
+                        // As the title's sound thread it takes over from: denormals
+                        // flushed to zero (`LARP_DENORMALS=keep`: kept).
+                        super::placement::console_float_mode();
                         while let Ok(job) = rx.recv() {
                             run(job);
                         }
