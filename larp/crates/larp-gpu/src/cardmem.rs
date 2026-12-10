@@ -177,7 +177,34 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let (figures, heaps) = (l.figures, l.heaps);
+    drop(l);
+    // The empty heaps kept (`LARP_KEEP_EMPTY_HEAPS`, `crate::texheap`).
+    if crate::texheap::keeps_empty() {
+        crate::texheap::keep_spares(spare_blocks(figures));
+        crate::texheap::release_aged_spares();
+    }
+    (figures, heaps)
+}
+
+/// Empty heaps each of the streamed textures' pools keeps while the use is
+/// at or under the target, with `LARP_KEEP_EMPTY_HEAPS=1`: 64 of them, 4 GiB
+/// of a pool (subbon/opex `7d587f57`).
+pub(crate) const SPARES_ROOM: usize = 64;
+/// The same while the use is over the target, or the system reports no
+/// figures.
+pub(crate) const SPARES_TIGHT: usize = 2;
+
+/// How many empty heaps each of the streamed textures' pools keeps for good,
+/// by the card's memory: [`SPARES_ROOM`] with the use at or under the
+/// target (the kept heaps are in the use, so they go as soon as it passes),
+/// else [`SPARES_TIGHT`]. Said to the allocator at each look
+/// (`crate::texheap::keep_spares`).
+pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
+    match figures {
+        Some(f) if f.used <= f.target() => SPARES_ROOM,
+        _ => SPARES_TIGHT,
+    }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -370,10 +397,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, spare]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {blocks} of {} MB{}, {} MB in heaps of one texture",
             mb(crate::texheap::BLOCK),
+            if crate::texheap::keeps_empty() { format!(", {spare} of them empty and kept") } else { String::new() },
             mb(all.saturating_sub(pooled))
         )
     });
@@ -424,5 +452,30 @@ mod tests {
         assert!(!packs_on(true, true, gb(6) + (512 << 20)));
         assert!(!packs_on(true, true, gb(10) - 1));
         assert!(!packs_on(false, true, gb(6)));
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
+
+    const GB: u64 = 1 << 30;
+
+    fn figures(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures { budget, system: budget, used })
+    }
+
+    #[test]
+    fn empty_heaps_are_kept_while_the_use_is_at_or_under_the_target() {
+        let target = figures(11 * GB, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(11 * GB, 6 * GB)), SPARES_ROOM);
+        assert_eq!(spare_blocks(figures(11 * GB, target)), SPARES_ROOM);
+    }
+
+    #[test]
+    fn few_empty_heaps_are_kept_past_the_target_or_with_no_figures() {
+        let target = figures(11 * GB, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(11 * GB, target + 1)), SPARES_TIGHT);
+        assert_eq!(spare_blocks(None), SPARES_TIGHT);
     }
 }

@@ -1036,6 +1036,24 @@ public:
     */
     LPCWSTR GetName() const;
 
+    /** \brief larp: keep the blocks that empty instead of releasing them (call once, before the
+    first allocation). Off by default: upstream's single empty block. */
+    void SetKeepEmpty(bool Keep);
+
+    /** \brief larp: with SetKeepEmpty, how many completely empty blocks the pool keeps for good.
+    It releases nothing: a block that empties stays, and `ReleaseAgedSpares` releases the empty
+    blocks past this count once they have been empty for a while. The default is one. */
+    void SetSpareBlocks(size_t Count);
+
+    /** \brief larp: with SetKeepEmpty, releases the completely empty blocks past the count of
+    `SetSpareBlocks` that have been empty for `MinAgeMs` milliseconds or more, the oldest first,
+    and never below the pool's minimum block count. Cheap when there are no more empty blocks than
+    the count. */
+    void ReleaseAgedSpares(UINT64 MinAgeMs);
+
+    /** \brief larp: the completely empty blocks the pool holds now (counted with SetKeepEmpty). */
+    size_t GetEmptyBlockCount();
+
     /** \brief Begins defragmentation process of the current pool.
 
     \param pDesc Structure filled with parameters of defragmentation.
