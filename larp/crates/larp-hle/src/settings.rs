@@ -97,6 +97,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
+            None if let Some(i) = self.environments() => format!("default ({}, the launcher's variables)", self.def.choices[i].text),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
@@ -115,6 +116,8 @@ impl Opt {
                     Target::Upscaler | Target::FrameGenerator => {
                         larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
                     }
+                    _ if let Some(i) = self.environments() => display_choice(self.def.target, self.def.choices[i].text),
+                    Target::FarShadows => larp_core::i18n::text("menu.default.launcher").to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
@@ -129,6 +132,16 @@ impl Opt {
                     None => title_word.to_owned(),
                 }
             }
+        }
+    }
+
+    /// For an option the environment's variables set when it is left at
+    /// default (the far shadows: the launcher's, which a choice in the file
+    /// wins over), the choice they amount to.
+    fn environments(&self) -> Option<usize> {
+        match self.def.target {
+            Target::FarShadows => larp_gpu::farshadows::from_environment().map(|i| i as usize),
+            _ => None,
         }
     }
 
@@ -317,7 +330,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::FarShadows => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -411,7 +424,7 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::FarShadows => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -461,6 +474,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::FarShadows => larp_gpu::farshadows::ask(value.map(|v| v as u32)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -477,6 +491,15 @@ fn ours(target: Target, value: Option<f64>) {
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    if target == Target::FarShadows {
+        let key = match text {
+            "full" => "menu.choice.shadows_full",
+            "one in three" => "menu.choice.shadows_one_in_three",
+            "light" => "menu.choice.shadows_light",
+            _ => return text.to_owned(),
+        };
+        return larp_core::i18n::text(key).to_owned();
     }
     let key = match text {
         "off" => Some("menu.choice.off"),
@@ -517,6 +540,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::FarShadows => larp_gpu::farshadows::status(),
         Target::Language
         | Target::FirstPerson
         | Target::Vignette
@@ -1113,6 +1137,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
             | Target::Fov(_)
+            | Target::FarShadows
             | Target::Language => None,
         }
     }
@@ -1167,6 +1192,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
             | Target::Fov(_)
+            | Target::FarShadows
             | Target::Language => {}
         }
     }
@@ -1712,6 +1738,45 @@ mod tests {
         assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+        }
+    }
+
+    /// The far shadows' line: its three choices by their file's words, a
+    /// change in play at once (one of the layer's own options, with or
+    /// without the title's settings hooks), no variable of its own (the
+    /// launcher's decide only at default), and its words in the menu.
+    #[test]
+    fn far_shadows_changes_at_once_and_reads_its_words() {
+        use larp_game::settings::When;
+        let def = SETTINGS.iter().find(|s| s.key == "far_shadows").expect("setting exists");
+        assert_eq!(def.target, Target::FarShadows);
+        assert!(!def.target.in_block());
+        assert_eq!(def.env, None);
+        assert_eq!(parse(def, "full"), Some(Some(0)));
+        assert_eq!(parse(def, "One in three"), Some(Some(1)));
+        assert_eq!(parse(def, "LIGHT"), Some(Some(2)));
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "far"), None);
+        let values: Vec<u32> = def.choices.iter().map(|c| c.value as u32).collect();
+        assert_eq!(
+            values,
+            [larp_gpu::farshadows::FULL, larp_gpu::farshadows::ONE_IN_THREE, larp_gpu::farshadows::LIGHT]
+        );
+        let opt = Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+        for live in [false, true] {
+            assert_eq!(opt.when(live), When::Now);
+        }
+        assert!(opt.text(None).starts_with("default ("));
+        assert_eq!(opt.text(Some(1)), "one in three");
+        for key in [
+            "setting.far_shadows.label",
+            "setting.far_shadows.about",
+            "menu.choice.shadows_full",
+            "menu.choice.shadows_one_in_three",
+            "menu.choice.shadows_light",
+            "menu.default.launcher",
+        ] {
+            assert!(larp_core::i18n::lookup(key).is_some(), "{key}");
         }
     }
 

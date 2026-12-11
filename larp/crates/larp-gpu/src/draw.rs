@@ -1619,29 +1619,12 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 /// ([`State::far_shadow_mesh`]).
 static SHADOW_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
-/// `LARP_SKIP_SHADOW_MESH`: the sun's shadow cascades whose mesh draws are
-/// kept (the nearest ones), `None` for all of them (unset, `0`, `off`).
-/// `far` (or `1`, `on`) keeps two, `keep=N` keeps N, `all` none. Read once.
+/// `LARP_SKIP_SHADOW_MESH` (the far shadows' "light" choice,
+/// `crate::farshadows`): the sun's shadow cascades whose mesh draws are
+/// kept in the frame being recorded (the nearest ones), `None` for all of
+/// them.
 fn far_shadow_keep() -> Option<u32> {
-    static KEEP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| {
-        let raw = std::env::var("LARP_SKIP_SHADOW_MESH").ok()?;
-        let v = raw.trim().to_ascii_lowercase();
-        let keep = match v.as_str() {
-            "" | "0" | "off" | "false" | "none" => None,
-            "1" | "on" | "true" | "far" | "near" | "smart" => Some(2),
-            "all" => Some(0),
-            _ => v.strip_prefix("keep=").or_else(|| v.strip_prefix("near=")).and_then(|n| n.parse().ok()),
-        };
-        match keep {
-            Some(keep) => tracing::info!(keep, "shadows: the sun's far cascades left out for mesh draws (LARP_SKIP_SHADOW_MESH)"),
-            None if !matches!(v.as_str(), "" | "0" | "off" | "false" | "none") => {
-                tracing::warn!(value = raw, "LARP_SKIP_SHADOW_MESH: not a value (off, far, all, keep=N), ignored");
-            }
-            None => {}
-        }
-        keep
-    })
+    crate::farshadows::at(recorded_frame).config.mesh_keep
 }
 
 /// The frame line's part for [`SHADOW_LEFT_OUT`], if any are left out, and
@@ -1654,7 +1637,7 @@ pub(crate) fn shadow_line(frames: f64) {
     crate::shadowfreeze::line(frames);
     let rested = SHADOW_RESTED.swap(0, Ordering::Relaxed);
     let narrowed = SHADOW_NARROWED.swap(0, Ordering::Relaxed);
-    if let Some(far) = far_every()
+    if let Some(far) = crate::farshadows::at(frame_now).config.every
         && (rested != 0 || narrowed != 0)
         && frames > 0.0
     {
@@ -1676,69 +1659,15 @@ static SHADOW_RESTED: AtomicU64 = AtomicU64::new(0);
 /// frame line ([`far_clear`]).
 static SHADOW_NARROWED: AtomicU64 = AtomicU64::new(0);
 
-/// `LARP_SHADOW_FAR_EVERY` (GTX10 pack; off by default): the sun's far
-/// shadow cascades are drawn one frame in `every`; in the frames between,
-/// nothing is drawn to them and their cells are not cleared, so the
-/// shadows the last drawing left stay (the near cascades are drawn every
-/// frame).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FarEvery {
-    /// One frame in this many (2 to 8).
-    every: u64,
-    /// The near cascades, drawn every frame: the cells before this one.
-    keep: u32,
-}
-
-/// The near cascades `LARP_SHADOW_FAR_EVERY` draws every frame (the cells
-/// before this one), if it is on (`crate::shadowfreeze`).
-pub(crate) fn far_keep() -> Option<u32> {
-    far_every().map(|far| far.keep)
-}
-
-fn far_every() -> Option<FarEvery> {
-    static EVERY: std::sync::OnceLock<Option<FarEvery>> = std::sync::OnceLock::new();
-    *EVERY.get_or_init(|| {
-        let raw = std::env::var("LARP_SHADOW_FAR_EVERY").ok()?;
-        match parse_far_every(&raw) {
-            Ok(Some(far)) => {
-                tracing::info!(
-                    every = far.every,
-                    near = far.keep,
-                    "shadows: the sun's far cascades drawn one frame in `every`, the `near` first ones every frame \
-                     (LARP_SHADOW_FAR_EVERY)"
-                );
-                Some(far)
-            }
-            Ok(None) => None,
-            Err(()) => {
-                tracing::warn!(value = raw, "LARP_SHADOW_FAR_EVERY: not a value (off, N from 2 to 8, N,keep=K), ignored");
-                None
-            }
-        }
-    })
-}
-
-/// `LARP_SHADOW_FAR_EVERY`'s value: unset, `0`, `1` or `off` for none; `N`
-/// (2 to 8) for the cascades after the first two drawn one frame in N;
-/// `N,keep=K` (or `N,K`) for those after the first K.
-fn parse_far_every(raw: &str) -> Result<Option<FarEvery>, ()> {
-    let v = raw.trim().to_ascii_lowercase();
-    if matches!(v.as_str(), "" | "0" | "1" | "off" | "false" | "none") {
-        return Ok(None);
-    }
-    let (n, keep) = match v.split_once(',') {
-        Some((n, k)) => (n.trim(), Some(k.trim())),
-        None => (v.as_str(), None),
-    };
-    let every: u64 = n.parse().map_err(|_| ())?;
-    if !(2..=8).contains(&every) {
-        return Err(());
-    }
-    let keep = match keep {
-        None => 2,
-        Some(k) => k.strip_prefix("keep=").or_else(|| k.strip_prefix("near=")).unwrap_or(k).trim().parse().map_err(|_| ())?,
-    };
-    Ok(Some(FarEvery { every, keep }))
+/// `LARP_SHADOW_FAR_EVERY` (the far shadows' "one frame in three" choice,
+/// `crate::farshadows`): the sun's far shadow cascades are drawn one frame
+/// in `every`; in the frames between, nothing is drawn to them and their
+/// cells are not cleared, so the shadows the last drawing left stay (the
+/// near cascades are drawn every frame). With the generation of the choice
+/// of the frame being recorded.
+fn far_every() -> Option<(crate::farshadows::FarEvery, u64)> {
+    let now = crate::farshadows::at(recorded_frame);
+    now.config.every.map(|far| (far, now.generation))
 }
 
 /// Frames the title's render thread has begun ([`render_frame_begins`]).
@@ -1758,7 +1687,7 @@ pub fn render_frame_begins() {
 /// the title, and the frame counted when they reach a call may be a later
 /// one (seen 11/12: with the far cascades drawn one frame in 3, a frame's
 /// draws and the passes reading them were split between two turns).
-fn recorded_frame() -> u64 {
+pub(crate) fn recorded_frame() -> u64 {
     if let Some(frame) = LIST_FRAME.with(std::cell::Cell::get) {
         return frame;
     }
@@ -1798,13 +1727,15 @@ pub(crate) fn in_list_frame<R>(frame: u64, work: impl FnOnce() -> R) -> R {
 
 /// A shadow atlas whose far cells `LARP_SHADOW_FAR_EVERY` has seen drawn
 /// to: the title's depth texture, its size, its cells' size and how many a
-/// row holds.
+/// row holds, and the generation of the far shadows' choice
+/// (`crate::farshadows`) it was seen under.
 #[derive(Debug)]
 struct Atlas {
     resource: usize,
     size: (u32, u32),
     cell: (u32, u32),
     cols: u32,
+    generation: u64,
     /// The last frames [`Atlas::draws`] decided for, and whether their far
     /// cells are drawn (`u64::MAX`: none), [`DECIDED`] of them, the next to
     /// replace at `next`. More than one: with `LARP_DEFER_LISTS`, threads
@@ -1822,8 +1753,31 @@ struct Atlas {
 }
 
 impl Atlas {
-    fn new(resource: usize, size: (u32, u32), cell: (u32, u32), cols: u32) -> Self {
-        Self { resource, size, cell, cols, decided: [(u64::MAX, true); DECIDED], next: 0, drawn: None, filled: None, cleared: None }
+    fn new(resource: usize, size: (u32, u32), cell: (u32, u32), cols: u32, generation: u64) -> Self {
+        Self {
+            resource,
+            size,
+            cell,
+            cols,
+            generation,
+            decided: [(u64::MAX, true); DECIDED],
+            next: 0,
+            drawn: None,
+            filled: None,
+            cleared: None,
+        }
+    }
+
+    /// Under the generation `generation` of the far shadows' choice: if the atlas
+    /// was seen under an earlier one, what it knew is another choice's (the
+    /// frames between were cleared whole and drawn, or left out of the
+    /// light choice's mesh draws, with no turn noted): it starts anew, its
+    /// far cells drawn at once. A list of a frame of an earlier generation
+    /// translated late changes nothing.
+    fn under(&mut self, generation: u64) {
+        if self.generation < generation {
+            *self = Atlas::new(self.resource, self.size, self.cell, self.cols, generation);
+        }
     }
 
     /// Whether the far cells hold a drawing: one reached them after the
@@ -1877,14 +1831,14 @@ const ATLASES_KEPT: usize = 4;
 
 /// Whether a draw to a far cell of the atlas `resource` (its size, its
 /// cells' size and how many a row holds) is drawn in `frame`.
-fn far_cells_draw(resource: usize, size: (u32, u32), cell: (u32, u32), cols: u32, frame: u64, every: u64) -> bool {
+fn far_cells_draw(resource: usize, size: (u32, u32), cell: (u32, u32), cols: u32, frame: u64, every: u64, generation: u64) -> bool {
     let mut atlases = ATLASES.lock().unwrap_or_else(|e| e.into_inner());
     let at = match atlases.iter().position(|a| a.resource == resource) {
         Some(at) => {
             let a = &mut atlases[at];
             if (a.size, a.cell, a.cols) != (size, cell, cols) {
                 // Made again, or another layout: drawn at once.
-                *a = Atlas::new(resource, size, cell, cols);
+                *a = Atlas::new(resource, size, cell, cols, generation);
             }
             at
         }
@@ -1892,11 +1846,12 @@ fn far_cells_draw(resource: usize, size: (u32, u32), cell: (u32, u32), cols: u32
             if atlases.len() >= ATLASES_KEPT {
                 atlases.remove(0);
             }
-            atlases.push(Atlas::new(resource, size, cell, cols));
+            atlases.push(Atlas::new(resource, size, cell, cols, generation));
             atlases.len() - 1
         }
     };
     let a = &mut atlases[at];
+    a.under(generation);
     let draws = a.draws(frame, every, frames_are_the_render_threads());
     if draws {
         // (The latest: an earlier frame's list may be translated after.)
@@ -1914,10 +1869,11 @@ const DECIDED: usize = 8;
 /// clear instead, the parts of the asked ones within its near cells (maybe
 /// none); `None` to clear as asked.
 pub(crate) fn far_clear(resource: usize, size: impl FnOnce() -> (u32, u32), rects: Option<&[RECT]>) -> Option<Vec<RECT>> {
-    let far = far_every()?;
+    let (far, generation) = far_every()?;
     let (cell, cols, (w, h)) = {
         let mut atlases = ATLASES.lock().unwrap_or_else(|e| e.into_inner());
         let a = atlases.iter_mut().find(|a| a.resource == resource)?;
+        a.under(generation);
         let frame = recorded_frame();
         if a.size != size() || a.draws(frame, far.every, frames_are_the_render_threads()) {
             // Drawn whole after it (or made again: the next draw sees it).
@@ -1962,6 +1918,7 @@ fn near_parts(rects: Option<&[RECT]>, size: (u32, u32), cell: (u32, u32), cols: 
 #[cfg(test)]
 mod far_every_tests {
     use super::*;
+    use crate::farshadows::{FarEvery, parse_far_every};
 
     #[test]
     fn far_every_values() {
@@ -1978,8 +1935,42 @@ mod far_every_tests {
     }
 
     #[test]
+    fn an_atlas_seen_under_another_choice_starts_anew() {
+        // One frame in three (generation 1), drawn at 10. Full at 11
+        // (generation 2: the atlas is not looked at, the frame clears it
+        // whole and draws it), one frame in three again from 12
+        // (generation 3).
+        let drawn_at_10 = || {
+            let mut a = Atlas::new(1, (768, 3072), (768, 768), 1, 1);
+            assert!(a.draws(10, 3, true));
+            a.cleared = Some(10);
+            a.filled = Some(10);
+            a
+        };
+        // Without the generation, 12 would rest on the drawing of 10 (two
+        // frames apart): the atlas holds 11's, the freeze's card 10's.
+        let mut kept = drawn_at_10();
+        kept.under(1);
+        assert!(!kept.draws(12, 3, true));
+        // With it, 12 is drawn at once, then the turns go on from there.
+        let mut a = drawn_at_10();
+        a.under(3);
+        assert!(a.draws(12, 3, true));
+        a.cleared = Some(12);
+        a.filled = Some(12);
+        assert!(!a.draws(13, 3, true));
+        assert!(!a.draws(14, 3, true));
+        assert!(a.draws(15, 3, true));
+        // A list of a frame of generation 1 translated late leaves it as it
+        // is, and its frame keeps its decision.
+        a.under(1);
+        assert_eq!(a.generation, 3);
+        assert!(!a.draws(13, 3, true));
+    }
+
+    #[test]
     fn far_cells_rest_between_their_frames() {
-        let mut a = Atlas::new(1, (768, 3072), (768, 768), 1);
+        let mut a = Atlas::new(1, (768, 3072), (768, 768), 1, 0);
         // A new atlas is drawn at once, then one frame in three; a frame
         // drawn clears the whole atlas first.
         let drawn: Vec<bool> = (10..17)
@@ -2011,7 +2002,7 @@ mod far_every_tests {
     fn far_cells_keep_their_frames_decision_when_lists_interleave() {
         // Lists of two frames translated at once (`LARP_DEFER_LISTS`): the
         // earlier frame asked again after the next one keeps its turn.
-        let mut a = Atlas::new(1, (768, 3072), (768, 768), 1);
+        let mut a = Atlas::new(1, (768, 3072), (768, 768), 1, 0);
         assert!(a.draws(10, 3, true));
         a.cleared = Some(10);
         a.filled = Some(10);
@@ -3466,7 +3457,7 @@ impl State {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
-            if self.targets.is_empty() && (far_shadow_keep().is_some() || far_every().is_some()) {
+            if self.targets.is_empty() && crate::farshadows::touched() {
                 // SAFETY: a live host texture.
                 let desc = unsafe { texture.GetDesc() };
                 self.depth_only_size = (desc.Width as u32, desc.Height);
@@ -6204,13 +6195,13 @@ impl State {
     /// clear is narrowed to the near cells, [`far_clear`]). Counted for the
     /// frame line.
     fn far_shadow_resting(&self) -> bool {
-        let Some(far) = far_every() else {
+        let Some((far, generation)) = far_every() else {
             return false;
         };
         let Some((cell, cols, size)) = self.atlas_cell() else {
             return false;
         };
-        if cell < far.keep || far_cells_draw(self.depth, self.depth_only_size, size, cols, recorded_frame(), far.every) {
+        if cell < far.keep || far_cells_draw(self.depth, self.depth_only_size, size, cols, recorded_frame(), far.every, generation) {
             return false;
         }
         SHADOW_RESTED.fetch_add(1, Ordering::Relaxed);

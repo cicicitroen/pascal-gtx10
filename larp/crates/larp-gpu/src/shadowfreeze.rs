@@ -172,35 +172,47 @@ fn note_in(list: usize, block: &Block, what: impl FnOnce() -> String) {
     let _ = (list, block, what);
 }
 
-/// Whether it is on: the first cascade it freezes (the near ones are drawn
-/// every frame), `None` when off. Read once.
-fn first_far() -> Option<usize> {
-    static ON: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("LARP_SHADOW_FAR_FREEZE").ok()?;
-        let v = raw.trim().to_ascii_lowercase();
-        if matches!(v.as_str(), "" | "0" | "off" | "false" | "none") {
-            return None;
-        }
-        if !matches!(v.as_str(), "1" | "on" | "true") {
-            tracing::warn!(value = raw, "LARP_SHADOW_FAR_FREEZE: not a value (1 or off), ignored");
-            return None;
-        }
-        let Some(keep) = crate::draw::far_keep() else {
-            tracing::warn!("LARP_SHADOW_FAR_FREEZE: needs LARP_SHADOW_FAR_EVERY, ignored");
-            return None;
-        };
-        let keep = keep as usize;
-        if !(1..CASCADES).contains(&keep) {
-            return None;
-        }
-        tracing::info!(
-            near = keep,
-            "shadows: the far cascades' constants frozen with the atlas in the frames it rests \
-             (LARP_SHADOW_FAR_FREEZE, 7th version: draws' views taken to rounding, views paired by their offsets)"
-        );
-        Some(keep)
-    })
+/// Whether it is on in the frame being recorded (`LARP_SHADOW_FAR_FREEZE`,
+/// or the far shadows' "one frame in three" choice, `crate::farshadows`):
+/// the first cascade it freezes (the near ones are drawn every frame) and
+/// the choice's generation, `None` when off.
+fn first_far() -> Option<(usize, u64)> {
+    let now = crate::farshadows::at(crate::draw::recorded_frame);
+    now.config.freeze.map(|far| (far, now.generation))
+}
+
+/// The generation of the far shadows' choice what is kept here was seen
+/// under ([`renew`]).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static RENEWING: Mutex<()> = Mutex::new(());
+
+/// Under the generation `generation` of the far shadows' choice: if what is kept
+/// here was seen under an earlier one, it is dropped (the frames between
+/// drew the far cells with nothing seen: the card's drawings are no longer
+/// what the atlas holds, and the near cells and the readers' views are of
+/// old frames). The new choice's first frame draws the far cells
+/// (`crate::draw` `Atlas::under`), which puts them on the card again.
+fn renew(generation: u64) {
+    if GENERATION.load(Relaxed) >= generation {
+        return;
+    }
+    let _one = RENEWING.lock().unwrap_or_else(|e| e.into_inner());
+    if GENERATION.load(Relaxed) >= generation {
+        return;
+    }
+    renewed(&mut CARD.lock().unwrap_or_else(|e| e.into_inner()), &mut NEAR.lock().unwrap_or_else(|e| e.into_inner()));
+    BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    GENERATION.store(generation, Relaxed);
+}
+
+/// The card and the near cells as at start; their counts of changes go on
+/// (a view dealt with before is dealt with again).
+fn renewed(card: &mut Card, near: &mut Near) {
+    card.held = [Held::Nothing; CASCADES];
+    card.by = [0; CASCADES];
+    card.changes += 1;
+    near.cells = [Vec::new(), Vec::new()];
+    near.changes += 1;
 }
 
 /// Whether it is on (a bind's table walk asks before it looks at a
@@ -408,9 +420,10 @@ pub(crate) fn seen(list: &HostList, address: u64, size: u32, atlas_cell: Option<
     if size != READER && size != WRITER {
         return;
     }
-    let Some(far) = first_far() else {
+    let Some((far, generation)) = first_far() else {
         return;
     };
+    renew(generation);
     count(if size == WRITER { at::SEEN_480 } else { at::SEEN_656 });
     if address == 0 || crate::pieces::holds(address, size as u64) {
         return;
@@ -739,11 +752,11 @@ fn moved(w: &[u32; READER_WORDS], first: &Cell, card: &[Held; CASCADES], far: us
 /// The frame line's part, whenever it is on: what was seen and changed, and
 /// why not.
 pub(crate) fn line(frames: f64) {
-    if first_far().is_none() || frames <= 0.0 {
+    let c: [f64; at::N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames.max(1.0));
+    let most_moved = MOST_MOVED.swap(0, Relaxed) as f64 / 1e6;
+    if crate::farshadows::at(crate::draw::frame_now).config.freeze.is_none() || frames <= 0.0 {
         return;
     }
-    let c: [f64; at::N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
-    let most_moved = MOST_MOVED.swap(0, Relaxed) as f64 / 1e6;
     tracing::info!(
         "shadows: far cascades frozen with the atlas (7th), a frame: views bound of 480 bytes {:.0} (cascade draws' {:.0}, \
          with the sun's axes but not recognised {:.2}; far drawings put on the card {:.2}, unknown ones {:.2}), of 656 bytes \
@@ -1321,6 +1334,35 @@ mod tests {
         assert!(!put(&mut card, 3, Held::Unseen, 9));
         assert_eq!(card.changes, 4);
         assert_eq!(card.held[2], Held::Nothing);
+    }
+
+    /// The far shadows' choice changed in the menu (`crate::farshadows`):
+    /// the card's drawings and the near cells of the choice before are
+    /// dropped. A resting frame's view is then left as the title wrote it
+    /// until its frame's near cells and the new choice's first far drawing
+    /// come, instead of being moved to a drawing the atlas no longer holds
+    /// (the frames between were drawn whole, unseen).
+    #[test]
+    fn a_new_choice_forgets_the_drawings_of_the_last() {
+        let view = view(RESTING_VIEW);
+        let (c2, c3) = (the_cell(DRAWN_CELL2), the_cell(DRAWN_CELL3));
+        let mut card = Card { held: [Held::Nothing; CASCADES], by: [0; CASCADES], changes: 0 };
+        assert!(put(&mut card, 2, Held::Drawing(c2), 7));
+        assert!(put(&mut card, 3, Held::Drawing(c3), 7));
+        let mut near = near_of(&[(0, the_cell(RESTING_CELL0)), (1, the_cell(RESTING_CELL1))]);
+        let first = paired(&view, &near, 2).expect("its frame's near cells").0;
+        assert_ne!(moved(&view, &first, &card.held, 2).0, view);
+        let before = (card.changes, near.changes);
+        renewed(&mut card, &mut near);
+        assert_eq!(card.held, [Held::Nothing; CASCADES]);
+        assert_eq!(card.by, [0; CASCADES]);
+        // The counts go on: a view dealt with before is dealt with again.
+        assert!(card.changes > before.0 && near.changes > before.1);
+        assert_eq!(paired(&view, &near, 2), Err(at::NO_NEAR));
+        assert_eq!(moved(&view, &first, &card.held, 2), (view, Some(at::NO_CARD), 0.0));
+        // The new choice's first far drawing (its first frame draws the far
+        // cells) is taken, in any list, the list numbers being forgotten.
+        assert!(put(&mut card, 2, Held::Drawing(c2), 7));
     }
 
     /// The near cells are kept once each, the latest last, cascades 0 and 1
