@@ -18,7 +18,8 @@ Install (step-by-step guide: GUIDE.en.md on the pack's page)
    - the game folder (the one with game_scarlett_master.exe): open it in File Explorer and drag it
      into the black window, then press Enter. The game must be original, not modified by AMRIATO
      (its launcher changes the exe and leaves the original as .stock): otherwise larp refuses it;
-   - the keyboard: A = AZERTY, Q = QWERTY.
+   - the keyboard: A = AZERTY, Q = QWERTY;
+   - the controls: K = keyboard and mouse, G = gamepad (its buttons on screen).
    Answers are kept in config-gtx10.cmd (delete it to be asked again).
 
 First launch
@@ -28,7 +29,8 @@ First launch
   GTX10_THREADS_MENU=2 in config-gtx10.cmd and run again (what is compiled is kept).
 - Hitches of a few seconds in game go away once the scenery has been seen once.
 - No game files are shipped or modified.
-- PlayStation pad: add SDL3.dll (SDL 3) to bin\. Xbox pad: nothing to do.
+- Gamepad: GTX10_MANETTE=1 in config-gtx10.cmd (add the line if missing) = the pad's buttons on
+  screen. PlayStation pad: add SDL3.dll (SDL 3) to bin\. Xbox pad: nothing else to do.
 
 In game
 - F10: larp menu (graphics, render scale, language, controls). After F10, press F6 to give the mouse
