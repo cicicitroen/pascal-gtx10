@@ -1637,16 +1637,18 @@ pub(crate) fn shadow_line(frames: f64) {
     crate::shadowfreeze::line(frames);
     let rested = SHADOW_RESTED.swap(0, Ordering::Relaxed);
     let narrowed = SHADOW_NARROWED.swap(0, Ordering::Relaxed);
+    let unseen = SHADOW_UNSEEN.swap(0, Ordering::Relaxed);
     if let Some(far) = crate::farshadows::at(frame_now).config.every
-        && (rested != 0 || narrowed != 0)
+        && (rested != 0 || narrowed != 0 || unseen != 0)
         && frames > 0.0
     {
         tracing::info!(
             "shadows: far cascades drawn one frame in {}: {:.0} draws a frame left out, {:.2} atlas clears a frame \
-             narrowed to the near cascades",
+             narrowed to the near cascades; {:.2} frames a frame that would rest drawn whole, the freeze not knowing them",
             far.every,
             rested as f64 / frames,
-            narrowed as f64 / frames
+            narrowed as f64 / frames,
+            unseen as f64 / frames
         );
     }
 }
@@ -1658,6 +1660,23 @@ static SHADOW_RESTED: AtomicU64 = AtomicU64::new(0);
 /// Clears of a shadow atlas narrowed to its near cascades since the last
 /// frame line ([`far_clear`]).
 static SHADOW_NARROWED: AtomicU64 = AtomicU64::new(0);
+
+/// Frames of an atlas whose far cells would rest and are drawn, the freeze
+/// not knowing them ([`far_seen`]), since the last frame line.
+static SHADOW_UNSEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the far cells of the atlas `resource` may rest in `frame` as far
+/// as the freeze goes (`LARP_SHADOW_FAR_FREEZE`, 8th version): without it,
+/// always (the rhythm alone, as before); with it, only where it knows the
+/// frames (`crate::shadowfreeze::sees`: the sun's atlas, its cascades'
+/// views recognised and the readers' views dealt with lately). Elsewhere
+/// the resting frames' readers would keep the title's cascades on an atlas
+/// holding an older drawing (seen in the city, 11/12: the freeze saw no
+/// cascade for minutes, and the far shadows flickered as with the rhythm
+/// alone): the far cells are drawn, at the rhythm's gain lost.
+fn far_seen(resource: usize, frame: u64) -> bool {
+    !crate::shadowfreeze::on() || crate::shadowfreeze::sees(resource, frame)
+}
 
 /// `LARP_SHADOW_FAR_EVERY` (the far shadows' "one frame in three" choice,
 /// `crate::farshadows`): the sun's far shadow cascades are drawn one frame
@@ -1703,9 +1722,9 @@ pub(crate) fn frame_now() -> u64 {
 }
 
 thread_local! {
-    /// The cell of the sun's shadow atlas the draw whose tables this
-    /// thread walks goes to, if it is one (`crate::shadowfreeze`).
-    static DRAWN_CELL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The cell of a shadow atlas the draw whose tables this thread walks
+    /// goes to, if it is one, with the atlas (`crate::shadowfreeze`).
+    static DRAWN_CELL: std::cell::Cell<Option<crate::shadowfreeze::AtlasCell>> = const { std::cell::Cell::new(None) };
     /// The frame of the list this thread translates for the title, if it
     /// is one of ours (`crate::list::thin`).
     static LIST_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -1796,12 +1815,18 @@ impl Atlas {
     }
 
     /// Whether the far cells are drawn in `frame`: decided at the first
-    /// ask of the frame, then the same for all of it.
-    fn draws(&mut self, frame: u64, every: u64, same_frame: bool) -> bool {
+    /// ask of the frame, then the same for all of it. A frame whose turn
+    /// is to rest is drawn all the same where `seen` says the freeze does
+    /// not know it ([`far_seen`]; asked only then).
+    fn draws(&mut self, frame: u64, every: u64, same_frame: bool, seen: impl FnOnce() -> bool) -> bool {
         if let Some(&(_, draws)) = self.decided.iter().find(|(f, _)| *f == frame) {
             return draws;
         }
-        let draws = !self.holds(same_frame) || self.drawn.is_none_or(|d| frame < d || frame - d >= every);
+        let mut draws = !self.holds(same_frame) || self.drawn.is_none_or(|d| frame < d || frame - d >= every);
+        if !draws && !seen() {
+            SHADOW_UNSEEN.fetch_add(1, Ordering::Relaxed);
+            draws = true;
+        }
         if draws {
             self.drawn = self.drawn.max(Some(frame));
         }
@@ -1852,7 +1877,7 @@ fn far_cells_draw(resource: usize, size: (u32, u32), cell: (u32, u32), cols: u32
     };
     let a = &mut atlases[at];
     a.under(generation);
-    let draws = a.draws(frame, every, frames_are_the_render_threads());
+    let draws = a.draws(frame, every, frames_are_the_render_threads(), || far_seen(resource, frame));
     if draws {
         // (The latest: an earlier frame's list may be translated after.)
         a.filled = a.filled.max(Some(frame));
@@ -1875,7 +1900,7 @@ pub(crate) fn far_clear(resource: usize, size: impl FnOnce() -> (u32, u32), rect
         let a = atlases.iter_mut().find(|a| a.resource == resource)?;
         a.under(generation);
         let frame = recorded_frame();
-        if a.size != size() || a.draws(frame, far.every, frames_are_the_render_threads()) {
+        if a.size != size() || a.draws(frame, far.every, frames_are_the_render_threads(), || far_seen(resource, frame)) {
             // Drawn whole after it (or made again: the next draw sees it).
             a.cleared = a.cleared.max(Some(frame));
             return None;
@@ -1942,7 +1967,7 @@ mod far_every_tests {
         // (generation 3).
         let drawn_at_10 = || {
             let mut a = Atlas::new(1, (768, 3072), (768, 768), 1, 1);
-            assert!(a.draws(10, 3, true));
+            assert!(a.draws(10, 3, true, || true));
             a.cleared = Some(10);
             a.filled = Some(10);
             a
@@ -1951,21 +1976,21 @@ mod far_every_tests {
         // frames apart): the atlas holds 11's, the freeze's card 10's.
         let mut kept = drawn_at_10();
         kept.under(1);
-        assert!(!kept.draws(12, 3, true));
+        assert!(!kept.draws(12, 3, true, || true));
         // With it, 12 is drawn at once, then the turns go on from there.
         let mut a = drawn_at_10();
         a.under(3);
-        assert!(a.draws(12, 3, true));
+        assert!(a.draws(12, 3, true, || true));
         a.cleared = Some(12);
         a.filled = Some(12);
-        assert!(!a.draws(13, 3, true));
-        assert!(!a.draws(14, 3, true));
-        assert!(a.draws(15, 3, true));
+        assert!(!a.draws(13, 3, true, || true));
+        assert!(!a.draws(14, 3, true, || true));
+        assert!(a.draws(15, 3, true, || true));
         // A list of a frame of generation 1 translated late leaves it as it
         // is, and its frame keeps its decision.
         a.under(1);
         assert_eq!(a.generation, 3);
-        assert!(!a.draws(13, 3, true));
+        assert!(!a.draws(13, 3, true, || true));
     }
 
     #[test]
@@ -1975,8 +2000,8 @@ mod far_every_tests {
         // drawn clears the whole atlas first.
         let drawn: Vec<bool> = (10..17)
             .map(|frame| {
-                let d = a.draws(frame, 3, true);
-                assert_eq!(a.draws(frame, 3, true), d, "the same all frame");
+                let d = a.draws(frame, 3, true, || true);
+                assert_eq!(a.draws(frame, 3, true, || true), d, "the same all frame");
                 if d {
                     a.cleared = Some(frame);
                     a.filled = Some(frame);
@@ -1987,14 +2012,14 @@ mod far_every_tests {
         assert_eq!(drawn, [true, false, false, true, false, false, true]);
         // A clear of the whole atlas in a frame that rests (counted in
         // another frame than the draws): the next frame draws.
-        assert!(!a.draws(17, 3, true));
+        assert!(!a.draws(17, 3, true, || true));
         a.cleared = Some(17);
-        assert!(a.draws(18, 3, true));
+        assert!(a.draws(18, 3, true, || true));
         // With frames counted by presents, a clear in the frame of the last
         // drawing is taken to come after it.
         a.filled = Some(18);
         a.cleared = Some(18);
-        assert!(a.draws(19, 3, false));
+        assert!(a.draws(19, 3, false, || true));
         assert!(!a.holds(false) && a.holds(true));
     }
 
@@ -2003,17 +2028,45 @@ mod far_every_tests {
         // Lists of two frames translated at once (`LARP_DEFER_LISTS`): the
         // earlier frame asked again after the next one keeps its turn.
         let mut a = Atlas::new(1, (768, 3072), (768, 768), 1, 0);
-        assert!(a.draws(10, 3, true));
+        assert!(a.draws(10, 3, true, || true));
         a.cleared = Some(10);
         a.filled = Some(10);
-        assert!(!a.draws(11, 3, true));
-        assert!(a.draws(10, 3, true));
-        assert!(!a.draws(12, 3, true));
-        assert!(!a.draws(11, 3, true));
-        assert!(a.draws(13, 3, true));
-        assert!(!a.draws(12, 3, true));
+        assert!(!a.draws(11, 3, true, || true));
+        assert!(a.draws(10, 3, true, || true));
+        assert!(!a.draws(12, 3, true, || true));
+        assert!(!a.draws(11, 3, true, || true));
+        assert!(a.draws(13, 3, true, || true));
+        assert!(!a.draws(12, 3, true, || true));
         assert_eq!(a.last_drawn(12), Some(10));
         assert_eq!(a.last_drawn(13), Some(13));
+    }
+
+    /// 8th version of the freeze, the city's case (11/12: for minutes the
+    /// freeze took no draw's view for a cascade's, changed no readers' view,
+    /// and the far cells went on resting): where the freeze does not know
+    /// the frames, the far cells are drawn in the frames that would rest,
+    /// and the readers read what the title drew; the rhythm comes back with
+    /// the freeze's sight.
+    #[test]
+    fn far_cells_do_not_rest_where_the_freeze_does_not_know_the_frames() {
+        let mut a = Atlas::new(1, (768, 3072), (768, 768), 1, 0);
+        // Its first frame draws, without asking.
+        assert!(a.draws(10, 3, true, || unreachable!()));
+        (a.cleared, a.filled) = (Some(10), Some(10));
+        // Not known: every frame is drawn, and is the last drawing.
+        for frame in 11..20 {
+            assert!(a.draws(frame, 3, true, || false), "frame {frame}");
+            (a.cleared, a.filled) = (Some(frame), Some(frame));
+        }
+        assert_eq!(a.last_drawn(19), Some(19));
+        // Known again: the rhythm, from the last frame drawn.
+        assert!(!a.draws(20, 3, true, || true));
+        assert!(!a.draws(21, 3, true, || true));
+        // A frame whose turn it is to draw does not ask.
+        assert!(a.draws(22, 3, true, || unreachable!()));
+        // Decided once: a frame keeps its turn whatever is known later.
+        assert!(!a.draws(21, 3, true, || false));
+        assert!(a.draws(15, 3, true, || true));
     }
 
     #[test]
@@ -6426,7 +6479,15 @@ impl State {
         // goes to, if it is one (a far cell's draw here is drawn: a resting
         // one is left out before), for the views its tables name.
         if crate::shadowfreeze::on() {
-            let cell = if compute { None } else { self.atlas_cell().map(|(cell, ..)| cell) };
+            let cell = if compute { None } else { self.atlas_cell() }.map(|(cell, _, cells)| crate::shadowfreeze::AtlasCell {
+                cell,
+                atlas: self.depth,
+                size: self.depth_only_size,
+                cells,
+            });
+            if let Some(cell) = &cell {
+                crate::shadowfreeze::staged(cell);
+            }
             DRAWN_CELL.with(|c| c.set(cell));
         }
         let host = heap.host()?;
