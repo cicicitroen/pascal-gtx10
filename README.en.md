@@ -26,6 +26,19 @@ Tested here on a **GTX 1080 8 GB**: **15–22 fps** at render scale 0.4 (768x432
 
 If you try another card, please report it in the repository's *Issues* (works or not, fps).
 
+**Settings measured on a GTX 1080 Ti** (1920x1080 output, `balanced` scale 0.58, same save and same view, references redone every 4 to 5 runs, more than 110 launches; measured with larp 1.3.0, the three settings already exist in pack v1.2): add to `config-gtx10.cmd`
+
+```
+set "GTX10_OMBRES=far"
+set "LARP_REFLEX=off"
+set "LARP_ONE_QUEUE=1"
+```
+
+- far shadows `far`: +6 to +8 %; Reflex off: +5 %; single queue: +4 to +5 %; **all three together: +10 %** (19.6 → 21.6 fps), with no crash and nothing visible;
+- no effect on this card: the game's "untested" settings, textures one level down, processor thread settings; 1280x720 output gains 12 % but the picture gets much blurrier.
+
+Measurement details (in French): [vp-fraps/pascal-gtx1080ti](https://github.com/vp-fraps/pascal-gtx1080ti/blob/main/docs/NOTES.md).
+
 > No game files are shipped or modified. Pipeline caches (compiled shaders) are not shared: they are derived from the game and specific to each card and driver. larp builds them on first launch.
 
 ## Requirements

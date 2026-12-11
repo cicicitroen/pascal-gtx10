@@ -26,6 +26,19 @@ Testée chez moi sur une **GTX 1080 8 Go** : **15 à 22 img/s** en rendu 0.4 (76
 
 Si tu essaies une autre carte, dis-le dans les *Issues* du dépôt (marche ou pas, img/s).
 
+**Réglages mesurés sur une GTX 1080 Ti** (sortie 1920x1080, échelle `balanced` 0.58, même sauvegarde et même vue, références refaites tous les 4 à 5 essais, plus de 110 lancements ; mesuré avec larp 1.3.0, les trois réglages existent déjà dans le pack v1.2) : ajouter dans `config-gtx10.cmd`
+
+```
+set "GTX10_OMBRES=far"
+set "LARP_REFLEX=off"
+set "LARP_ONE_QUEUE=1"
+```
+
+- ombres lointaines `far` : +6 à +8 % ; Reflex coupé : +5 % ; une seule file : +4 à +5 % ; **les trois ensemble : +10 %** (19,6 → 21,6 img/s), sans plantage ni défaut visible ;
+- sans effet sur cette carte : les réglages « non testés » du jeu, les textures un cran plus bas, les réglages des fils du processeur ; la sortie en 1280x720 gagne 12 % mais l'image devient nettement plus floue.
+
+Détail des mesures : [vp-fraps/pascal-gtx1080ti](https://github.com/vp-fraps/pascal-gtx1080ti/blob/main/docs/NOTES.md).
+
 > Rien du jeu n'est fourni ni modifié. Les pipelines (shaders compilés) ne sont pas partagés : ce sont des dérivés du jeu, propres à chaque carte et pilote. larp les compile au premier lancement.
 
 ## Prérequis
