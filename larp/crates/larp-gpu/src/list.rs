@@ -1917,6 +1917,19 @@ extern "system" fn clear_dsv(
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    // `LARP_SHADOW_FAR_EVERY`: a shadow atlas whose far cascades rest in
+    // this frame keeps them; only its near cells are cleared.
+    let size = || {
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        (d.Width as u32, d.Height)
+    };
+    let near = crate::draw::far_clear(record.resource as usize, size, rects);
+    let rects = match near.as_deref() {
+        Some([]) => return,
+        Some(near) => Some(near),
+        None => rects,
+    };
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
