@@ -701,6 +701,25 @@ pub struct SettingsManager {
     pub set_slot: usize,
 }
 
+/// The title's own globals for the world LOD scale and the distance made of
+/// it (`larp_hle::settings` `lod_scale_once`): the scale is a f32 at
+/// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
+/// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
+/// (+0x5c7c855), while the layer's `lod_scale` option wanted another value
+/// for the whole session. The hold puts that value back where the title's
+/// per-frame consumer divides by it. The metres global at +0x6b520b0 is
+/// written only by the title's settings apply and never clobbered, so the
+/// hold never writes it.
+///
+/// The places and globals are ToLIManl/VIctory-Hydra's (ecbd78be7, "Stage 14"); the code here is ours.
+#[derive(Debug, Clone, Copy)]
+pub struct LodScale {
+    /// Offset in the image of the world LOD scale (a f32).
+    pub scale: usize,
+    /// Offset in the image of the distance made of it (a f32).
+    pub metres: usize,
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1240,6 +1259,16 @@ impl AudioMixUnlock {
 /// 4. `ISpatialAudioClient::IsAudioObjectFormatSupported`
 /// 5. `ISpatialAudioClient::ActivateSpatialAudioStream`
 ///
+/// The title's fence wait `(fence, value, comparison, mode)`, which spins on
+/// the fence's value in memory, and the offset in the image of its default
+/// comparison (larpcity/larp#4477, as taken into VODKA 0.5.0;
+/// `apps/larp` `hooks.rs` `fence_wait`).
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    pub default_compare: usize,
+}
+
 /// When `*force_stereo` (`title+0x9AE_A534`, `u8`, read at `0x1E7_F739` and
 /// `0x1E7_F760`) is non-zero, the initializer forces stereo format selection.
 /// Detoured by `larp_hle::spatial_fallback` to diagnose COM failures and fall
@@ -1333,6 +1362,10 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// The title's world LOD scale and the metres global beside it, which
+    /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
+    /// `lod_scale`).
+    pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1355,10 +1388,20 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    pub fence_wait: Option<FenceWait>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            // Eight pushes, `sub rsp, 58h`.
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {
@@ -1801,6 +1844,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         restart_flag_at: 0x248B,
         set_slot: 0x40,
     }),
+    // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
+    // +0x5c7c855) and the metres global it is made into. The latter is
+    // never clobbered: the hold does not write it.
+    lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },

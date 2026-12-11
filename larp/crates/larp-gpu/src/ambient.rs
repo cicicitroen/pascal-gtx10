@@ -185,7 +185,12 @@ pub(crate) fn on(role: Role) -> bool {
 /// setting the stand-in while the title runs: `ambient` (as `LARP_AMBIENT`;
 /// `0`: off), `once`, `chroma` (`1`: on), `air`, `specular`, `hue`, `self`,
 /// `calm`, `knee`, `least`, `most`, `night` (as their variables). For trying
-/// settings without a restart.
+/// settings without a restart. Also the switches of the VODKA reprises
+/// (`crate::livetune`).
+pub(crate) fn watch() {
+    watch_live();
+}
+
 fn watch_live() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -229,7 +234,7 @@ fn watch_live() {
                                     miss_replaced_cell().store(value != "0", AtomicOrdering::Relaxed);
                                     tracing::info!(on = value != "0", "reflections' miss program left out where the stand-in replaces it: updated live");
                                 }
-                                _ => {}
+                                other => crate::livetune::set_live(other, value),
                             }
                         }
                     }

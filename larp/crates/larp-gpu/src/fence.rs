@@ -69,6 +69,37 @@ fn set_event(event: usize) {
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
 }
 
+/// The title's own fence wait (`apps/larp` `hooks.rs` `fence_wait`), which
+/// spins on the fence's value in memory, sleeps instead in `WaitOnAddress`
+/// on that value, woken by [`set`] (larpcity/larp#4477, as taken into
+/// VODKA 0.5.0 and 0.5.1). On while this holds: `LARP_OPT_FENCE_WAIT=0`
+/// turns it off at start, `fencewait=0|1` in `LARP_AMBIENT_LIVE` at any
+/// time (the detour then calls the title's own wait).
+pub fn title_wait_cell() -> &'static std::sync::atomic::AtomicBool {
+    static ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    ON.get_or_init(|| {
+        let off = std::env::var("LARP_OPT_FENCE_WAIT")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO"));
+        std::sync::atomic::AtomicBool::new(!off)
+    })
+}
+
+/// Whether the title's fence wait sleeps on the value ([`title_wait_cell`]).
+pub fn title_wait_on() -> bool {
+    title_wait_cell().load(Ordering::Relaxed)
+}
+
+/// Sleeps until the `size` bytes at `addr` differ from those at `cmp`, a
+/// wake on `addr`, or `timeout_ms`; true unless the time ran out.
+///
+/// # Safety
+/// `addr` and `cmp` are readable and aligned for `size` bytes (1, 2, 4 or
+/// 8) for the whole call.
+pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usize, timeout_ms: u32) -> bool {
+    // SAFETY: the caller's.
+    unsafe { windows_sys::Win32::System::Threading::WaitOnAddress(addr, cmp, size, timeout_ms) != 0 }
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         FENCE,
@@ -167,6 +198,9 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    // Title threads asleep on the value in its fence wait ([`title_wait_on`]).
+    // SAFETY: the fence's own value, alive while the fence is.
+    unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast()) };
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
