@@ -39,7 +39,6 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
-    float soft;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -79,12 +78,7 @@ float4 texel(Corner c) : SV_Target {
         if ((flags & 1u) != 0u) {
             col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
         } else {
-            // A shoulder (`soft`, 0..1): the dark parts take the whole gain and
-            // white stays white, where the plain gain clips everything above
-            // 1/gain (at +0.5 EV, a sunlit floor or wall, the same as white).
-            float3 lin = pow(max(col.rgb, 0.0), 2.2);
-            float k = exposure_mul > 1.0 ? saturate(soft) * (exposure_mul - 1.0) : 0.0;
-            lin = lin * exposure_mul / (1.0 + k * lin);
+            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
     }
@@ -104,32 +98,6 @@ pub fn ask_exposure(ev: f64) {
 /// Current exposure offset in EV.
 pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
-}
-
-/// How much of a raised exposure rolls off into white instead of clipping
-/// (`LARP_EXPOSURE_SOFT`, 0 = the plain gain, 1 = white stays white; default
-/// 1), stored as f32 bits; `evsoft=` in the live file of the stand-in.
-fn exposure_soft_cell() -> &'static AtomicU32 {
-    static SET: OnceLock<AtomicU32> = OnceLock::new();
-    SET.get_or_init(|| {
-        let v = std::env::var("LARP_EXPOSURE_SOFT").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
-        AtomicU32::new(if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }.to_bits())
-    })
-}
-
-pub(crate) fn exposure_soft() -> f32 {
-    f32::from_bits(exposure_soft_cell().load(Ordering::Relaxed))
-}
-
-/// Sets the shoulder of a raised exposure (clamped to 0..=1).
-pub(crate) fn set_exposure_soft_live(spec: &str) {
-    let Ok(v) = spec.trim().parse::<f32>() else { return };
-    if !v.is_finite() {
-        return;
-    }
-    let v = v.clamp(0.0, 1.0);
-    exposure_soft_cell().store(v.to_bits(), Ordering::Relaxed);
-    tracing::info!(soft = v, "raised exposure's shoulder: updated live");
 }
 
 /// Whether a non-zero exposure offset is currently active.
@@ -207,7 +175,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 4,
+                        Num32BitValues: 3,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -414,7 +382,7 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, exposure_soft().to_bits()];
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {

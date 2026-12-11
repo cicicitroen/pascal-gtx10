@@ -64,9 +64,6 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
-    /// A compute program's part in the stand-in for the indirect light
-    /// (`crate::ambient`), by its name in the container.
-    pub(crate) ambient: Option<crate::ambient::Role>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,7 +112,6 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
             })
         })
         .clone()
@@ -219,6 +215,16 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
+                    // One of the title's known ones (#81): counted, and said in one line for all.
+                    Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                        tracing::debug!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
+                        );
+                        known::met();
+                    }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -384,7 +390,6 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
-        ambient: None,
     }))
 }
 
@@ -636,37 +641,19 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Shader hashes skipped while the title runs (`skip=` in `LARP_AMBIENT_LIVE`,
-/// for measuring what a program costs): draws and dispatches of pipelines with
-/// one of them are dropped, as with `LARP_SKIP_PIPELINES`.
-static LIVE_SKIPS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
-static LIVE_SKIPS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Sets the live skips from `skip=`'s value (an empty one clears them).
-pub(crate) fn set_live_skips(value: &str) {
-    let hashes = parse_skip_hashes(value);
-    let n = hashes.len();
-    *LIVE_SKIPS.write().unwrap_or_else(|e| e.into_inner()) = hashes;
-    LIVE_SKIPS_ON.store(n > 0, std::sync::atomic::Ordering::Relaxed);
-    tracing::info!(n, "pipelines skipped live (skip= in LARP_AMBIENT_LIVE): updated");
-}
-
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if !hashes.is_empty() {
-        if let Some(shader) = shaders.iter().find(|shader| hashes.contains(&shader.hash)) {
-            return Some(shader.hash.as_str());
-        }
+    if hashes.is_empty() {
+        return None;
     }
-    if LIVE_SKIPS_ON.load(std::sync::atomic::Ordering::Relaxed) {
-        let live = LIVE_SKIPS.read().unwrap_or_else(|e| e.into_inner());
-        return shaders.iter().find(|shader| live.contains(&shader.hash)).map(|shader| shader.hash.as_str());
-    }
-    None
+    shaders
+        .iter()
+        .find(|shader| hashes.contains(&shader.hash))
+        .map(|shader| shader.hash.as_str())
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
@@ -973,6 +960,7 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+mod known;
 mod make;
 mod manifest;
 pub(crate) mod samplers;

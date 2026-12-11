@@ -61,7 +61,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ### D. `Error: no replacement shaders: none of these folders exists`
 - **Cause:** You ran `larp.exe` outside the Larp runtime folder. (A source build run from `target\release\` finds `target\shader-replace` on its own; with a custom `CARGO_TARGET_DIR`, set `LARP_SHADER_REPLACE` to the repository's `target\shader-replace`.)
-- **Fix:** Copy `larp.exe` into your full Larp package's **`Larp\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`.
+- **Fix:** Copy `larp.exe` into your full Larp package's **`Larp\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`. To run a source build's `target\release\larp.exe` in place, see [Running a source build in place](../README.md#running-a-source-build-in-place) for the other runtime files.
 
 ### E. Command Prompt Opens and Closes Immediately
 - **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `larp.exe` directly.
@@ -132,12 +132,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Windows Defender Flagging `larp.exe` / `larp.zip`:**
   - False positive: `larp.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p larp` yourself.
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
-  - The game draws its world with mesh shaders, which GTX 10 cards lack. Put the **mesh shader patch** beside `larp.exe`: its `d3d12.dll` and its `meshemu\` folder (with `tools\meshemu-conv.exe`). This is a GPL-3.0 build of [ff7-rebirth-mesh-shaderless-patch](https://github.com/JimmyMcThiccus/ff7-rebirth-mesh-shaderless-patch), the same one the AMRIATO build ships. It reports mesh shaders and runs each mesh draw as compute plus vertex work. `logs\play.log` then says `mesh shader patch's d3d12.dll ... loaded: mesh draws are emulated`.
-  - Ray tracing needs DXR tier 1.1, which Pascal does not have. larp turns it off by itself (`host ray tracing: needs tier 1.1`), so reflections and RT shadows are missing.
-  - Two compute programs that hang a GTX 1080 (`TEX LAYOUT`, `DEVICE_HUNG`) are skipped automatically with the patch (`LARP_PASCAL_HANGS=1` keeps them).
-  - Keep the patch's `meshemu\corner.txt`: indirect mesh draws are then drawn in one step ("corner draws", ported from AMRIATO; the log's `corner draws:` lines count them). `LARP_MESH_CORNER=0` turns that off.
-  - **Two graphics cards** (for example a GTX 1650 driving the monitor and a GTX 1080 rendering): larp now plays on the card with the most VRAM. Use `LARP_ADAPTER=1080` to name the card.
-  - Expect roughly 10–12 FPS on a GTX 1080 at 720p: the emulation costs a quarter to a third of the GPU's time. A frame-generation tool on the second card (Lossless Scaling with its "preferred GPU" set to that card) can raise what you see without slowing the 1080.
+  - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by Larp's GPU layer. If `logs/play.log` reports `host GPU has no mesh shaders (or no shader model 6.6)`, the host cannot create the affected translated mesh-shader pipeline; missing geometry or black areas can therefore be a hardware-capability limitation, not damaged game textures. Reinstalling the game or clearing its texture cache cannot add these D3D12 features.
+  - On a card with no DXR at all (tier 0.0, e.g. GTX 1650) larp stops when it makes its GPU device: `play.log` shows `host device: unsupported GPU`, and larp exits with code 78. `LARP_ALLOW_NO_RT=1` starts the title anyway, without host ray tracing; it is expected to stall or crash once 3D gameplay begins. A tier 1.0 card (e.g. GTX 1660) runs with a `host device: DXR tier 1.0` warning: host ray tracing stays off, so indirectly lit places are dark. Under Wine/Proton the tier comes from vkd3d-proton: make sure `VKD3D_CONFIG` has no `nodxr`.
 - **Linux / Proton (`vkd3d-proton`):**
   - Use the **Linux/Proton release zip** and the `linux/` scripts inside it (see `README-LINUX.txt` in the zip) — do not use `configure.cmd`/`series-x.cmd` on Linux (Windows PowerShell wrappers). Scripts are pure LF.
   - Black world/models but UI fine on Linux = Wine's stub `d3dcompiler_47.dll`: run `linux/setup.sh` (installs Microsoft's real one) or `winetricks -q d3dcompiler_47`.
@@ -179,5 +175,34 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
-   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
+   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+
+The `.bat` launchers from `docs/launchers` run `zip-logs` by themselves when the game ends with a code other than `0`, and print the zip's path before the window closes.
+
+**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+
+### What the first lines of `play.log` say
+
+Each run starts its log with which larp it is and what it runs on, so a report can be read without asking:
+
+```
+larp           build v1.3.0-amd (AMD build), commit 0123456789ab
+exe            larp.exe 41234432 bytes, SHA-256 <64 hex digits>
+os             Windows 10.0 build 26100
+cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors
+memory         32768 MB of RAM; commit limit 40960 MB (RAM and page file)
+launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<path> ...
+```
+
+- `larp`: the release the program was built as. If it is not the version you meant to install, an older copy is being started.
+- `exe`: compare the SHA-256 with the release's file to rule out a damaged or modified `larp.exe`.
+- `os`: under Wine or Proton it names Wine's version and the host's kernel.
+- `launch`: the options of `larp run` and every `LARP_*` variable set. A variable whose value is a path is listed by name only.
+- `gpu` follows a few lines later, once the D3D12 device is made: the card's name, vendor and device id, driver version, its memory and the budget Windows gives the game.
+
+No computer name, account name or serial number is written.
+
+### "does not translate" lines
+
+`shader: 29 of the title's 29 compute programs without a DXIL part did not translate ... (known, harmless, see #81)` is expected on every run that translates shaders and is not a crash cause. A `WARN ... shader: does not translate` line with a `hash=` is a different program: include it in a report.
