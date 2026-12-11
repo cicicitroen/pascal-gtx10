@@ -29,3 +29,5 @@ C:\Users\<user>:
 D:\uSeRs\<user>
 D:\uSeRs\Example
 C:\Users\Smith,Jane
+C:\Users\me
+D:\Users\Somebody
