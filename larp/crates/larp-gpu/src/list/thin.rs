@@ -313,6 +313,10 @@ pub(crate) struct Recording {
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
+    /// The frame the title began it in: its calls are that frame's when
+    /// a thread of ours reaches them later (`LARP_SHADOW_FAR_EVERY`,
+    /// `crate::draw::in_list_frame`).
+    frame: u64,
 }
 
 #[derive(Default)]
@@ -338,6 +342,7 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
+            frame: crate::draw::frame_now(),
         }
     }
 
@@ -410,7 +415,7 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             // (A global table is read under [`reading`], at each draw.)
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (_calls, closed) = crate::draw::in_list_frame(self.frame, || translate(back, &chunk, &self.abandoned));
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             self.translated.fetch_add(1, Release);

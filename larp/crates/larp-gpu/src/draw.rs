@@ -1651,6 +1651,7 @@ pub(crate) fn shadow_line(frames: f64) {
     if left_out != 0 && frames > 0.0 {
         tracing::info!("shadows: {:.0} mesh draws a frame left out in far cascades", left_out as f64 / frames);
     }
+    crate::shadowfreeze::line(frames);
     let rested = SHADOW_RESTED.swap(0, Ordering::Relaxed);
     let narrowed = SHADOW_NARROWED.swap(0, Ordering::Relaxed);
     if let Some(far) = far_every()
@@ -1686,6 +1687,12 @@ struct FarEvery {
     every: u64,
     /// The near cascades, drawn every frame: the cells before this one.
     keep: u32,
+}
+
+/// The near cascades `LARP_SHADOW_FAR_EVERY` draws every frame (the cells
+/// before this one), if it is on (`crate::shadowfreeze`).
+pub(crate) fn far_keep() -> Option<u32> {
+    far_every().map(|far| far.keep)
 }
 
 fn far_every() -> Option<FarEvery> {
@@ -1745,12 +1752,48 @@ pub fn render_frame_begins() {
 }
 
 /// The frame being recorded: the render thread's ([`RENDER_FRAMES`]) once
-/// its hook has run, else the frames presented so far.
+/// its hook has run, else the frames presented so far. On a thread of ours
+/// that translates a written-down list (`LARP_DEFER_LISTS`), the frame the
+/// title began that list in ([`in_list_frame`]): those threads run behind
+/// the title, and the frame counted when they reach a call may be a later
+/// one (seen 11/12: with the far cascades drawn one frame in 3, a frame's
+/// draws and the passes reading them were split between two turns).
 fn recorded_frame() -> u64 {
+    if let Some(frame) = LIST_FRAME.with(std::cell::Cell::get) {
+        return frame;
+    }
+    frame_now()
+}
+
+/// [`recorded_frame`] on the title's side, as a list begins.
+pub(crate) fn frame_now() -> u64 {
     match RENDER_FRAMES.load(Ordering::Relaxed) {
         0 => crate::queue::presented(),
         frame => frame,
     }
+}
+
+thread_local! {
+    /// The cell of the sun's shadow atlas the draw whose tables this
+    /// thread walks goes to, if it is one (`crate::shadowfreeze`).
+    static DRAWN_CELL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The frame of the list this thread translates for the title, if it
+    /// is one of ours (`crate::list::thin`).
+    static LIST_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `work` (a translation of a written-down list) with `frame` as
+/// [`recorded_frame`]: the frame the title began the list in.
+pub(crate) fn in_list_frame<R>(frame: u64, work: impl FnOnce() -> R) -> R {
+    let before = LIST_FRAME.with(|f| f.replace(Some(frame)));
+    struct Back(Option<u64>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LIST_FRAME.with(|f| f.set(self.0));
+        }
+    }
+    let _back = Back(before);
+    work()
 }
 
 /// A shadow atlas whose far cells `LARP_SHADOW_FAR_EVERY` has seen drawn
@@ -1762,10 +1805,14 @@ struct Atlas {
     size: (u32, u32),
     cell: (u32, u32),
     cols: u32,
-    /// The frame [`Atlas::draws`] was decided for (`u64::MAX`: none yet).
-    frame: u64,
-    /// Whether the far cells are drawn in [`Atlas::frame`].
-    draws: bool,
+    /// The last frames [`Atlas::draws`] decided for, and whether their far
+    /// cells are drawn (`u64::MAX`: none), [`DECIDED`] of them, the next to
+    /// replace at `next`. More than one: with `LARP_DEFER_LISTS`, threads
+    /// of ours translate lists of two frames at once, and a single frame
+    /// kept was decided again, the other way, when the earlier frame's
+    /// lists came back (seen 11/12: far cascades half drawn).
+    decided: [(u64, bool); DECIDED],
+    next: usize,
     /// The last frame they were decided drawn in.
     drawn: Option<u64>,
     /// The last frame a draw reached them, and the last frame the whole
@@ -1776,7 +1823,7 @@ struct Atlas {
 
 impl Atlas {
     fn new(resource: usize, size: (u32, u32), cell: (u32, u32), cols: u32) -> Self {
-        Self { resource, size, cell, cols, frame: u64::MAX, draws: true, drawn: None, filled: None, cleared: None }
+        Self { resource, size, cell, cols, decided: [(u64::MAX, true); DECIDED], next: 0, drawn: None, filled: None, cleared: None }
     }
 
     /// Whether the far cells hold a drawing: one reached them after the
@@ -1797,14 +1844,23 @@ impl Atlas {
     /// Whether the far cells are drawn in `frame`: decided at the first
     /// ask of the frame, then the same for all of it.
     fn draws(&mut self, frame: u64, every: u64, same_frame: bool) -> bool {
-        if self.frame != frame {
-            self.frame = frame;
-            self.draws = !self.holds(same_frame) || self.drawn.is_none_or(|d| frame < d || frame - d >= every);
-            if self.draws {
-                self.drawn = Some(frame);
-            }
+        if let Some(&(_, draws)) = self.decided.iter().find(|(f, _)| *f == frame) {
+            return draws;
         }
-        self.draws
+        let draws = !self.holds(same_frame) || self.drawn.is_none_or(|d| frame < d || frame - d >= every);
+        if draws {
+            self.drawn = self.drawn.max(Some(frame));
+        }
+        self.decided[self.next] = (frame, draws);
+        self.next = (self.next + 1) % DECIDED;
+        draws
+    }
+
+    /// The last frame up to `frame` its far cells were decided drawn in,
+    /// among those it keeps.
+    #[cfg(test)]
+    fn last_drawn(&self, frame: u64) -> Option<u64> {
+        self.decided.iter().filter(|&&(f, d)| d && f != u64::MAX && f <= frame).map(|&(f, _)| f).max()
     }
 }
 
@@ -1843,10 +1899,14 @@ fn far_cells_draw(resource: usize, size: (u32, u32), cell: (u32, u32), cols: u32
     let a = &mut atlases[at];
     let draws = a.draws(frame, every, frames_are_the_render_threads());
     if draws {
-        a.filled = Some(frame);
+        // (The latest: an earlier frame's list may be translated after.)
+        a.filled = a.filled.max(Some(frame));
     }
     draws
 }
+
+/// Frames an [`Atlas`] keeps its decision for.
+const DECIDED: usize = 8;
 
 /// For a clear of the depth texture `resource` (`size` gives its size) with
 /// the title's `rects` (none: all of it): if it is a shadow atlas whose far
@@ -1861,7 +1921,7 @@ pub(crate) fn far_clear(resource: usize, size: impl FnOnce() -> (u32, u32), rect
         let frame = recorded_frame();
         if a.size != size() || a.draws(frame, far.every, frames_are_the_render_threads()) {
             // Drawn whole after it (or made again: the next draw sees it).
-            a.cleared = Some(frame);
+            a.cleared = a.cleared.max(Some(frame));
             return None;
         }
         (a.cell, a.cols, a.size)
@@ -1945,6 +2005,24 @@ mod far_every_tests {
         a.cleared = Some(18);
         assert!(a.draws(19, 3, false));
         assert!(!a.holds(false) && a.holds(true));
+    }
+
+    #[test]
+    fn far_cells_keep_their_frames_decision_when_lists_interleave() {
+        // Lists of two frames translated at once (`LARP_DEFER_LISTS`): the
+        // earlier frame asked again after the next one keeps its turn.
+        let mut a = Atlas::new(1, (768, 3072), (768, 768), 1);
+        assert!(a.draws(10, 3, true));
+        a.cleared = Some(10);
+        a.filled = Some(10);
+        assert!(!a.draws(11, 3, true));
+        assert!(a.draws(10, 3, true));
+        assert!(!a.draws(12, 3, true));
+        assert!(!a.draws(11, 3, true));
+        assert!(a.draws(13, 3, true));
+        assert!(!a.draws(12, 3, true));
+        assert_eq!(a.last_drawn(12), Some(10));
+        assert_eq!(a.last_drawn(13), Some(13));
     }
 
     #[test]
@@ -6353,6 +6431,13 @@ impl State {
             once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
             return None;
         };
+        // `LARP_SHADOW_FAR_FREEZE`: the cell of the sun's atlas this draw
+        // goes to, if it is one (a far cell's draw here is drawn: a resting
+        // one is left out before), for the views its tables name.
+        if crate::shadowfreeze::on() {
+            let cell = if compute { None } else { self.atlas_cell().map(|(cell, ..)| cell) };
+            DRAWN_CELL.with(|c| c.set(cell));
+        }
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
@@ -7162,6 +7247,15 @@ impl State {
         if title.is_none() {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
+        }
+        // `LARP_SHADOW_FAR_FREEZE`: the sun's cascades' constant views, seen
+        // here whichever way the entry is read after (most lie in the fed
+        // heap, read in the heap view with no copy of the list's).
+        if kind == ResourceType::Cbv
+            && crate::shadowfreeze::on()
+            && let Some(View::Constant(address, size)) = crate::descriptor::view(handle)
+        {
+            crate::shadowfreeze::seen(list, address, size, DRAWN_CELL.with(std::cell::Cell::get));
         }
         let record = crate::descriptor::staged_record(handle);
         // Named by the list already, with nothing left to make readable (or
