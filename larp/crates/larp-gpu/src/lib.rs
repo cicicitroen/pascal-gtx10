@@ -81,6 +81,7 @@ mod perf_flags;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
+pub mod livetune;
 pub mod frame;
 mod finals;
 pub mod cardzones;

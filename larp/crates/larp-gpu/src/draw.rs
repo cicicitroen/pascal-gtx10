@@ -4587,6 +4587,10 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let tiles_barrier = p.tiles_barrier && crate::livetune::tiles_barrier_on();
+        if tiles_barrier {
+            uav_barrier(list);
+        }
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4605,6 +4609,9 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
+        }
+        if tiles_barrier {
+            uav_barrier(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -7772,6 +7779,10 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        let tiles_barrier = p.tiles_barrier && crate::livetune::tiles_barrier_on();
+        if tiles_barrier {
+            uav_barrier(list);
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7794,6 +7805,9 @@ impl State {
                 )
             }
         };
+        if tiles_barrier {
+            uav_barrier(list);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -8933,6 +8947,19 @@ mod hud_scissors_reuse_tests {
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
     }
+}
+
+/// A global UAV barrier on `list`: every unordered-access write before it is
+/// done before any after it (`tiled_lighting:CS_MaterialTilesInitial`,
+/// `crate::pipeline::host::TILES_INITIAL`; larpcity/larp PR #4576).
+fn uav_barrier(list: &HostList) {
+    // SAFETY: an open list; a global UAV barrier names no resource.
+    unsafe {
+        list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }])
+    };
 }
 
 #[cfg(test)]

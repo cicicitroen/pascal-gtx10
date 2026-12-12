@@ -585,7 +585,20 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// `tiled_lighting:CS_MaterialTilesInitial` ([`TILES_INITIAL`]): its
+    /// dispatches get a global UAV barrier before and after when
+    /// `crate::livetune::tiles_barrier_on`.
+    pub(crate) tiles_barrier: bool,
 }
+
+/// `tiled_lighting:CS_MaterialTilesInitial`, which builds the material
+/// tiles' lists that the next lighting passes read. On a host without DXR
+/// 1.1 (a GTX 1660 SUPER, tried live), its output was read before it was
+/// done and tiles flickered black at the edges of geometry; a global UAV
+/// barrier before and after each of its dispatches took the flicker away.
+/// From larpcity/larp PR #4576 (commit `c529c9c`, GPL-3.0), without the
+/// PR's passes left out (the pack's launcher has its own list).
+pub(crate) const TILES_INITIAL: &str = "bad01f53f53248e5";
 
 /// How [`with_rect_fallback`] ended.
 #[derive(Debug)]
@@ -903,6 +916,14 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let tiles_barrier = compute.is_some_and(|cs| cs.hash == TILES_INITIAL);
+            if tiles_barrier {
+                tracing::info!(
+                    on = crate::livetune::tiles_barrier_on(),
+                    "tiled_lighting:CS_MaterialTilesInitial made: global UAV barriers around its dispatches when on \
+                     (LARP_TILES_BARRIER=1 or tilesbarrier=1 live; off by default)"
+                );
+            }
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -918,6 +939,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                tiles_barrier,
             });
         }
         let Some(g) = g else {
@@ -975,6 +997,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                tiles_barrier: false,
             });
         }
 
@@ -1101,6 +1124,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            tiles_barrier: false,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
