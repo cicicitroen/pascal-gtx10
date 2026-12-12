@@ -71,9 +71,39 @@ set "LARP_PRELOAD_THREADS=2"
 set "LARP_PRELOAD_THREADS_MENU=%GTX10_THREADS_MENU%"
 rem Un pipeline mesh neuf ne fige plus l'image : l'objet apparait quelques images plus tard.
 set "LARP_ASYNC_MESH=20"
-rem Ombres lointaines du soleil (2 cascades sur 4) sans les objets mesh : +3 %% d'img/s, ombres plus courtes au loin.
-rem Coupe par defaut ; GTX10_OMBRES=far dans config-gtx10.cmd pour l'activer.
+rem Reglages repris d'autres forks de larp et de PR de larp (VODKA, opex, larpcity/larp #3863, #595, #4576, #3859,
+rem #2416, #2606, #3035), plus quatre reglages deja dans larp. Tous COUPES par defaut : GTX10_REPRISES=1 dans
+rem config-gtx10.cmd les allume ensemble ; chacun se coupe a part (ex. LARP_DEFER_LISTS=0, LARP_WAIT_SPIN_US=0).
+rem Sur une GTX 1080 Ti la carte est le plafond : aucun gain d'img/s prouve, aucun plantage vu avec, mais une charge
+rem du processeur plus haute est a eclaircir (suspects : LARP_WAIT_SPIN_US, LARP_DEFER_LISTS).
+if "%GTX10_REPRISES%"=="1" (
+  if not defined LARP_DEFER_LISTS set "LARP_DEFER_LISTS=1"
+  if not defined LARP_KEEP_EMPTY_HEAPS set "LARP_KEEP_EMPTY_HEAPS=1"
+  if not defined LARP_TILES_BARRIER set "LARP_TILES_BARRIER=1"
+  if not defined LARP_OPT_FEED_UNLOCKED set "LARP_OPT_FEED_UNLOCKED=1"
+  if not defined LARP_ONE_LOCK_BIND set "LARP_ONE_LOCK_BIND=1"
+  if not defined LARP_SCRATCH_REUSE set "LARP_SCRATCH_REUSE=1"
+  if not defined LARP_MIPS_TRIM_ONCE set "LARP_MIPS_TRIM_ONCE=1"
+  if not defined LARP_DESCRIPTOR_STRIPES set "LARP_DESCRIPTOR_STRIPES=1"
+  if not defined LARP_TEXTURE_AT_CACHE set "LARP_TEXTURE_AT_CACHE=1"
+  if not defined LARP_COPY_MEMO set "LARP_COPY_MEMO=1"
+  if not defined LARP_WAIT_SPIN_US set "LARP_WAIT_SPIN_US=50"
+)
+rem Ombres lointaines du soleil (2 cascades sur 4), comme F10 > Ombres lointaines (un choix fait dans F10 passe avant,
+rem garde dans settings.ini ; F10 > "defaut" rend la main au lanceur). Dans config-gtx10.cmd :
+rem   GTX10_OMBRES vide (defaut) : completes, a chaque image ;
+rem   GTX10_OMBRES=optimisees : redessinees une image sur 3, gelees avec l'atlas entre deux (aussi rapide que far,
+rem     ombres gardees ; en ville, si le gel ne reconnait pas l'image, elles sont dessinees en entier, sans gain) ;
+rem   GTX10_OMBRES=far : allegees, sans les objets mesh : +3 %% d'img/s, ombres plus courtes au loin.
 set "LARP_SKIP_SHADOW_MESH=%GTX10_OMBRES%"
+if /i "%GTX10_OMBRES%"=="optimisees" (
+  set "LARP_SKIP_SHADOW_MESH="
+  if not defined LARP_SHADOW_FAR_EVERY set "LARP_SHADOW_FAR_EVERY=3"
+)
+rem Rythme a la main, pour un essai : GTX10_OMBRES_RYTHME=2 ("3,keep=1" : a partir de la 2e cascade).
+if defined GTX10_OMBRES_RYTHME set "LARP_SHADOW_FAR_EVERY=%GTX10_OMBRES_RYTHME%"
+rem Avec un rythme, le gel suit l'atlas (sans lui, les ombres lointaines clignotent). LARP_SHADOW_FAR_FREEZE=0 le coupe.
+if defined LARP_SHADOW_FAR_EVERY if not defined LARP_SHADOW_FAR_FREEZE set "LARP_SHADOW_FAR_FREEZE=1"
 if /i "%~1"=="precompile" set "LARP_PRELOAD=1"
 if /i "%~1"=="dred" set "LARP_D3D12_DRED=1"
 rem Lumiere indirecte de substitution (sans RT materiel, les interieurs seraient noirs). Reglages en direct dans
@@ -153,8 +183,10 @@ if errorlevel 2 ( set "CLAVIER=qwerty" ) else ( set "CLAVIER=azerty" )
   echo set "GTX10_CARTE=GTX 10"
   echo rem Threads de compilation au premier lancement : 2 si celui-ci plante / 2 if the first start crashes.
   echo set "GTX10_THREADS_MENU=6"
-  echo rem Ombres lointaines du soleil sans les objets mesh, +3 %% d'img/s / far sun shadows without mesh objects, +3 %% fps: far
+  echo rem Ombres lointaines du soleil : optimisees ^(une image sur 3, gelees^) ou far ^(sans les objets mesh^) / far sun shadows: optimisees ^(one frame in 3, frozen^) or far ^(without mesh objects^)
   echo set "GTX10_OMBRES="
+  echo rem Reglages repris d'autres forks, coupes par defaut ^(voir Jouer-GTX10.cmd^) / settings from other forks, off by default: 1
+  echo set "GTX10_REPRISES="
 )
 echo %Q_FAIT%
 exit /b 0
