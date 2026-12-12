@@ -177,13 +177,46 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let (figures, heaps) = (l.figures, l.heaps);
+    drop(l);
+    // The empty heaps kept (`LARP_KEEP_EMPTY_HEAPS`, `crate::texheap`).
+    if crate::texheap::keeps_empty() {
+        crate::texheap::keep_spares(spare_blocks(figures));
+        crate::texheap::release_aged_spares();
+    }
+    (figures, heaps)
+}
+
+/// Empty heaps each of the streamed textures' pools keeps while the use is
+/// at or under the target, with `LARP_KEEP_EMPTY_HEAPS=1`: 64 of them, 4 GiB
+/// of a pool (subbon/opex `7d587f57`).
+pub(crate) const SPARES_ROOM: usize = 64;
+/// The same while the use is over the target, or the system reports no
+/// figures.
+pub(crate) const SPARES_TIGHT: usize = 2;
+
+/// How many empty heaps each of the streamed textures' pools keeps for good,
+/// by the card's memory: [`SPARES_ROOM`] with the use at or under the
+/// target (the kept heaps are in the use, so they go as soon as it passes),
+/// else [`SPARES_TIGHT`]. Said to the allocator at each look
+/// (`crate::texheap::keep_spares`).
+pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
+    match figures {
+        Some(f) if f.used <= f.target() => SPARES_ROOM,
+        _ => SPARES_TIGHT,
+    }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// Last available sample for logging. Calling look here could refresh the
+/// budget and reset the allocation counters just to produce a report.
+pub(crate) fn last_figures() -> Option<Figures> {
+    LOOK.try_lock().ok()?.figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -275,6 +308,40 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// Whether the small host copies are packed into heaps they share
+/// (`crate::copyheaps`): on an AMD card whose budget is under
+/// [`SHARE_UNDER`], on Windows ([`packs_on`]), where a committed buffer of
+/// 64 KiB takes 256 KiB. Packing saves memory and nothing else, so other
+/// cards make each copy committed. `LARP_PACK_COPIES=1` or `0` says it for
+/// the run, whatever the card.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    // By the first figures there are, and then for the run, as
+    // [`share_pool`].
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| {
+                packs_on(crate::host::host().is_some_and(|h| h.is_amd()), crate::host::on_wine(), f.budget)
+            })
+        }),
+    })
+}
+
+/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
+/// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
+/// vkd3d-proton, whose small committed buffers were not measured, so there
+/// each copy stays committed (`LARP_PACK_COPIES=1` still packs them).
+fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
+    amd && !wine && budget < SHARE_UNDER
+}
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
@@ -330,10 +397,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, spare]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {blocks} of {} MB{}, {} MB in heaps of one texture",
             mb(crate::texheap::BLOCK),
+            if crate::texheap::keeps_empty() { format!(", {spare} of them empty and kept") } else { String::new() },
             mb(all.saturating_sub(pooled))
         )
     });
@@ -357,4 +425,57 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packs_on;
+
+    #[test]
+    fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
+        let gb = |n: u64| n << 30;
+        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
+        assert!(packs_on(true, false, gb(6) + (512 << 20)));
+        assert!(packs_on(true, false, gb(10) - 1));
+        // A larger AMD card, and any other vendor's: as before.
+        assert!(!packs_on(true, false, gb(10)));
+        assert!(!packs_on(true, false, gb(15)));
+        assert!(!packs_on(false, false, gb(6)));
+        assert!(!packs_on(false, false, gb(23)));
+    }
+
+    #[test]
+    fn copies_are_not_packed_by_default_under_wine() {
+        let gb = |n: u64| n << 30;
+        // The same 8 GB AMD card under vkd3d-proton: not measured there, so
+        // as before.
+        assert!(!packs_on(true, true, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, true, gb(10) - 1));
+        assert!(!packs_on(false, true, gb(6)));
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
+
+    const GB: u64 = 1 << 30;
+
+    fn figures(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures { budget, system: budget, used })
+    }
+
+    #[test]
+    fn empty_heaps_are_kept_while_the_use_is_at_or_under_the_target() {
+        let target = figures(11 * GB, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(11 * GB, 6 * GB)), SPARES_ROOM);
+        assert_eq!(spare_blocks(figures(11 * GB, target)), SPARES_ROOM);
+    }
+
+    #[test]
+    fn few_empty_heaps_are_kept_past_the_target_or_with_no_figures() {
+        let target = figures(11 * GB, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(11 * GB, target + 1)), SPARES_TIGHT);
+        assert_eq!(spare_blocks(None), SPARES_TIGHT);
+    }
 }

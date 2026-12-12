@@ -51,6 +51,21 @@ Sans ray tracing matériel, la lumière indirecte du jeu laisse les intérieurs 
 |---|---|---|
 | `evsoft` | 1 | Exposition (F10 > Image > Exposition) à épaule douce : le sombre prend tout le gain, le blanc ne brûle plus. 0 = ancien EV qui coupe. |
 
+## Réglages repris d'autres forks (coupés par défaut)
+
+Repris de VODKA, d'opex et de pull requests de larp, chacun derrière son interrupteur, **coupés par défaut**. `GTX10_REPRISES=1` dans `config-gtx10.cmd` les allume tous ; un réglage posé à part dans `config-gtx10.cmd` passe avant (ex. `LARP_DEFER_LISTS=0`). Sur une GTX 1080 Ti, la carte est le plafond : aucun gain d'img/s prouvé, aucun plantage vu avec ; une charge du processeur plus haute reste à expliquer (suspects : `LARP_WAIT_SPIN_US`, `LARP_DEFER_LISTS`).
+
+En direct (une clé retirée du fichier garde sa dernière valeur : la remettre à 0 plutôt que l'effacer) :
+
+| Clé | Variable | Effet |
+|---|---|---|
+| `tilesbarrier` | `LARP_TILES_BARRIER` | Barrières UAV autour des listes de tuiles de l'éclairage (larp #4576) : contre des tuiles noires qui clignotent. |
+| `mipsonce` | `LARP_MIPS_TRIM_ONCE` | Mémoire de la carte regardée une fois par image pour les mips, pas à chaque envoi (larp #3035). |
+| `scratchreuse` | `LARP_SCRATCH_REUSE` | Tampons des vues d'un dessin gardés d'un dessin à l'autre (larp #2606). |
+| `onelockbind` | `LARP_ONE_LOCK_BIND` | Pipeline et signature d'un dessin gardés sous un seul verrou (larp #2416, en partie). |
+
+Au lancement seulement : `LARP_DEFER_LISTS` (`1` ou `auto` : listes traduites par des fils de larp, larp #3863), `LARP_KEEP_EMPTY_HEAPS` (tas de textures vides gardés, contre la perte de la carte, larp #595 par opex), `LARP_OPT_FEED_UNLOCKED` (tas alimenté en 8 morceaux, hors verrou, larp #3859). Et quatre réglages déjà dans larp, que `GTX10_REPRISES=1` allume aussi : `LARP_DESCRIPTOR_STRIPES`, `LARP_TEXTURE_AT_CACHE`, `LARP_COPY_MEMO` (à 1), `LARP_WAIT_SPIN_US` (à 50 : attente active avant de dormir).
+
 ## Diagnostic
 
 | Clé | Effet |
