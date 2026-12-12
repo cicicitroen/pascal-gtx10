@@ -89,9 +89,21 @@ if "%GTX10_REPRISES%"=="1" (
   if not defined LARP_COPY_MEMO set "LARP_COPY_MEMO=1"
   if not defined LARP_WAIT_SPIN_US set "LARP_WAIT_SPIN_US=50"
 )
-rem Ombres lointaines du soleil (2 cascades sur 4) sans les objets mesh : +3 %% d'img/s, ombres plus courtes au loin.
-rem Coupe par defaut ; GTX10_OMBRES=far dans config-gtx10.cmd pour l'activer.
+rem Ombres lointaines du soleil (2 cascades sur 4), comme F10 > Ombres lointaines (un choix fait dans F10 passe avant,
+rem garde dans settings.ini ; F10 > "defaut" rend la main au lanceur). Dans config-gtx10.cmd :
+rem   GTX10_OMBRES vide (defaut) : completes, a chaque image ;
+rem   GTX10_OMBRES=optimisees : redessinees une image sur 3, gelees avec l'atlas entre deux (aussi rapide que far,
+rem     ombres gardees ; en ville, si le gel ne reconnait pas l'image, elles sont dessinees en entier, sans gain) ;
+rem   GTX10_OMBRES=far : allegees, sans les objets mesh : +3 %% d'img/s, ombres plus courtes au loin.
 set "LARP_SKIP_SHADOW_MESH=%GTX10_OMBRES%"
+if /i "%GTX10_OMBRES%"=="optimisees" (
+  set "LARP_SKIP_SHADOW_MESH="
+  if not defined LARP_SHADOW_FAR_EVERY set "LARP_SHADOW_FAR_EVERY=3"
+)
+rem Rythme a la main, pour un essai : GTX10_OMBRES_RYTHME=2 ("3,keep=1" : a partir de la 2e cascade).
+if defined GTX10_OMBRES_RYTHME set "LARP_SHADOW_FAR_EVERY=%GTX10_OMBRES_RYTHME%"
+rem Avec un rythme, le gel suit l'atlas (sans lui, les ombres lointaines clignotent). LARP_SHADOW_FAR_FREEZE=0 le coupe.
+if defined LARP_SHADOW_FAR_EVERY if not defined LARP_SHADOW_FAR_FREEZE set "LARP_SHADOW_FAR_FREEZE=1"
 if /i "%~1"=="precompile" set "LARP_PRELOAD=1"
 if /i "%~1"=="dred" set "LARP_D3D12_DRED=1"
 rem Lumiere indirecte de substitution (sans RT materiel, les interieurs seraient noirs). Reglages en direct dans
@@ -171,7 +183,7 @@ if errorlevel 2 ( set "CLAVIER=qwerty" ) else ( set "CLAVIER=azerty" )
   echo set "GTX10_CARTE=GTX 10"
   echo rem Threads de compilation au premier lancement : 2 si celui-ci plante / 2 if the first start crashes.
   echo set "GTX10_THREADS_MENU=6"
-  echo rem Ombres lointaines du soleil sans les objets mesh, +3 %% d'img/s / far sun shadows without mesh objects, +3 %% fps: far
+  echo rem Ombres lointaines du soleil : optimisees ^(une image sur 3, gelees^) ou far ^(sans les objets mesh^) / far sun shadows: optimisees ^(one frame in 3, frozen^) or far ^(without mesh objects^)
   echo set "GTX10_OMBRES="
   echo rem Reglages repris d'autres forks, coupes par defaut ^(voir Jouer-GTX10.cmd^) / settings from other forks, off by default: 1
   echo set "GTX10_REPRISES="
