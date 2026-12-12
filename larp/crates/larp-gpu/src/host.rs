@@ -2763,6 +2763,19 @@ fn require_shader_caps(device: &ID3D12Device) {
                 shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
             );
         }
+        // Pack GTX10: with the mesh shader patch (a GTX 10 card), the run goes
+        // on as in 1.2.3: the few pipelines that need SV_Barycentrics are
+        // refused one by one and the rest of the world draws.
+        RequiredShaderCaps::Refused {
+            missing_barycentrics,
+            missing_mesh_shaders,
+        } if crate::meshemu::patch() => {
+            tracing::warn!(
+                "host device: no {} on this card; the mesh shader patch is loaded, so the run goes on (the \
+                 pipelines that need them are refused one by one)",
+                shader_cap_names(missing_barycentrics, missing_mesh_shaders),
+            );
+        }
         RequiredShaderCaps::Refused {
             missing_barycentrics,
             missing_mesh_shaders,
@@ -3418,6 +3431,29 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
+    // The card `LARP_ADAPTER` names, else the one with the most memory of its
+    // own: on a PC with two cards Windows' high-performance order can put the
+    // small one driving the monitor first (ported from AMRIATO).
+    if let Some((adapter, name, own)) = larp_shader::emit::host::hardware_adapter() {
+        let mut candidate: Option<ID3D12Device> = None;
+        let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
+            .and_then(|()| candidate.ok_or_else(windows::core::Error::empty))
+            .and_then(|dev| enhanced_barriers(&dev).map(|()| dev));
+        match created {
+            Ok(dev) => {
+                tracing::info!(
+                    adapter = %name,
+                    own_memory_mb = own >> 20,
+                    "host device on the card with the most memory of its own (LARP_ADAPTER names another)"
+                );
+                return Ok(dev);
+            }
+            Err(e) => {
+                tracing::info!(adapter = %name, error = %e, "host device: LARP_ADAPTER card refused");
+                last_err = Some(e);
+            }
+        }
+    }
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
         while let Ok(adapter) = unsafe {
@@ -7914,7 +7950,7 @@ impl Host {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
             let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
-            tracing::info!(supported = mesh, "host device: mesh shaders");
+            tracing::info!(supported = mesh, emulated = crate::meshemu::patch(), "host device: mesh shaders");
             mesh
         })
     }
@@ -12103,6 +12139,50 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            // Pack GTX10: what the list held, to name the invalid command
+            // (with LARP_D3D12_DRED=1 every command, or every title program,
+            // is noted).
+            {
+                let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+                let pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                // SAFETY: a plain query of our list.
+                let kind = unsafe { self.list.GetType() }.0;
+                tracing::error!(commands = notes.len(), kind, "list that did not close: pipelines {pipelines:?}");
+                // Pack GTX10: whose DispatchMesh (slot 79) the list calls: D3D12Core.dll
+                // rather than meshemu's d3d12.dll is a list meshemu did not hook.
+                {
+                    use windows_sys::Win32::System::LibraryLoader::{
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+                        GetModuleHandleExW,
+                    };
+                    let name = |p: *const std::ffi::c_void| -> String {
+                        let mut m = std::ptr::null_mut();
+                        // SAFETY: a lookup of the module holding the address.
+                        if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, p.cast(), &mut m) } == 0 {
+                            return format!("{p:?}");
+                        }
+                        let mut buf = [0u16; 260];
+                        // SAFETY: a buffer of its size.
+                        let n = unsafe { GetModuleFileNameW(m, buf.as_mut_ptr(), 260) } as usize;
+                        format!("{}+{:#x}", String::from_utf16_lossy(&buf[..n]), p as usize - m as usize)
+                    };
+                    let slots = |raw: *mut std::ffi::c_void| -> String {
+                        // SAFETY: a live COM object: its first word is its vtable.
+                        let vt = unsafe { *(raw as *const *const *const std::ffi::c_void) };
+                        // SAFETY: a command list vtable has these slots.
+                        let (s79, s80, s12) = unsafe { (*vt.add(79), *vt.add(80), *vt.add(12)) };
+                        format!("obj {raw:?} vtable {vt:?} DispatchMesh {} Barrier {} DrawInstanced {}", name(s79), name(s80), name(s12))
+                    };
+                    tracing::error!("list that did not close, as held: {}", slots(self.list.as_raw()));
+                    if let Ok(l6) = self.list.cast::<ID3D12GraphicsCommandList6>() {
+                        tracing::error!("list that did not close, as List6: {}", slots(l6.as_raw()));
+                    }
+                }
+                let from = notes.len().saturating_sub(600);
+                for (n, note) in notes.iter().enumerate().skip(from) {
+                    tracing::error!("list that did not close, command {n}: {}", note.0.chars().take(4000).collect::<String>());
+                }
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -12574,7 +12654,15 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if !dred_on() {
-            crate::capture::op(std::ptr::from_ref(self) as usize, what);
+            // Pack GTX10 (diagnostics): LARP_GTX10_NOTES=1 keeps the texts
+            // without markers, for the dump of a list that does not close.
+            if std::env::var_os("LARP_GTX10_NOTES").is_some() {
+                let what = what();
+                crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
+                self.notes.lock().unwrap_or_else(|e| e.into_inner()).push((what, range));
+            } else {
+                crate::capture::op(std::ptr::from_ref(self) as usize, what);
+            }
             return;
         }
         {
@@ -15280,6 +15368,7 @@ impl Meter {
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
+            crate::draw::shadow_line(line_frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -18713,7 +18802,74 @@ pub fn set_borderless(on: bool) -> bool {
     }
 }
 
+/// The borderless window over its monitor again ([`refit_borderless`]).
+const WM_APP_REFIT: u32 = 0x8000 + 0x4E;
+
+/// A borderless window the title resized (its settings fit the window to
+/// the work area at the picture's aspect: 1813x1020 beside the taskbar on a
+/// 1920x1080 screen at 125 %) covers its monitor again, as it did. At most
+/// a few times a run, so that a title that insists is not fought forever.
+fn refit_borderless(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let topmost = match WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(w) if w.hwnd == hwnd.0 as usize => w.topmost,
+        _ => return,
+    };
+    // SAFETY: our caller's window, on its own thread; plain calls on it.
+    unsafe {
+        // Minimized (or hidden) is no resize of the title's: it covers its
+        // monitor again once shown.
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut now = RECT::default();
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+            || GetWindowRect(hwnd, &mut now).is_err()
+        {
+            return;
+        }
+        let m = monitor.rcMonitor;
+        // As [`switch_borderless`] made it: a pixel short where it keeps
+        // composed flip (topmost then).
+        let h = if topmost { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
+        if now.left == m.left && now.top == m.top && now.right - now.left == m.right - m.left && now.bottom - now.top == h {
+            return;
+        }
+        static REFITS: AtomicU32 = AtomicU32::new(0);
+        if REFITS.fetch_add(1, Ordering::Relaxed) >= 8 {
+            return;
+        }
+        let z_after = if topmost { HWND_TOPMOST } else { HWND_TOP };
+        let _ = SetWindowPos(hwnd, Some(z_after), m.left, m.top, m.right - m.left, h, SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+        tracing::info!(
+            was_width = now.right - now.left,
+            was_height = now.bottom - now.top,
+            width = m.right - m.left,
+            height = h,
+            "display mode: the title resized the borderless window; it covers its monitor again"
+        );
+    }
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_APP_REFIT {
+        refit_borderless(HWND(hwnd));
+        return true;
+    }
+    // Resized while borderless (not by Alt+Enter, which takes the window
+    // out of [`WINDOWED`] first): checked once the move is done, on the
+    // window's thread, after this message.
+    if message == WM_WINDOWPOSCHANGED
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+        && WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.hwnd == hwnd as usize)
+    {
+        // SAFETY: a plain post to this window.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd)), WM_APP_REFIT, WPARAM(0), LPARAM(0));
+        }
+        return false;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));

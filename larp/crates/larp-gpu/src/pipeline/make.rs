@@ -968,6 +968,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if let Some(budget) = async_mesh(p) {
+            // Made by a worker; its draws are dropped until then (`LARP_ASYNC_MESH`).
+            wait_budgeted(p, frame, budget);
+            return p.made.get()?.as_ref();
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -1054,6 +1059,32 @@ fn quad_variant_waits() -> bool {
         }
         on
     })
+}
+
+/// `LARP_ASYNC_MESH=<ms>` (GTX 10 patch, off by default): a pipeline with a mesh stage is not
+/// waited for past `<ms>` a frame (a budget shared by all threads, [`wait_budgeted`]): a worker
+/// makes it, and its draws are dropped until it is made. On a GTX 1080 an emulated mesh pipeline
+/// (`meshemu`) takes 0.1 to 2.7 s to make, blob on disk or not: the proxy builds its emulation
+/// pipelines from the shaders each time, without the cached blob. Each one the world met first
+/// held the frame that long; the object now shows a few frames late instead. Compute and the
+/// decoration bake's pipelines are always waited for ([`Pending::lasting`]), and those that
+/// draws asked for in earlier runs are made at the menu (`LARP_KEEP_DRAWN_PIPELINES`). Returns
+/// the budget when `p` is one of those.
+fn async_mesh(p: &Pending) -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    let budget = BUDGET.get_or_init(|| {
+        let raw = std::env::var("LARP_ASYNC_MESH").ok();
+        let budget = raw.as_deref().and_then(|v| v.trim().parse::<u64>().ok()).map(|ms| Duration::from_millis(ms.max(1)));
+        if let Some(d) = budget {
+            tracing::info!(
+                budget_ms = d.as_millis() as u64,
+                "pipelines: mesh pipelines are made by the workers, their draws dropped until made (LARP_ASYNC_MESH)"
+            );
+        }
+        budget
+    }).as_ref().copied()?;
+    let mesh = p.shaders.iter().any(|s| s.stage == "mesh");
+    (mesh && !p.lasting()).then_some(budget)
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -2312,6 +2343,35 @@ fn next(worker: usize) -> Arc<Pending> {
     }
 }
 
+/// Whether the workers only the hold has ([`hold_workers_for`]) work now:
+/// while the title is held at its menu, and while it stands on its loading
+/// screen until its second batch is made ([`wait_until_all_made`]); it
+/// draws nothing then either. In play they wait aside.
+fn extra_wanted() -> bool {
+    holding_input() || AT_PHASES.load(Ordering::Relaxed)
+}
+
+/// [`next`] for one of those workers: `None` as soon as they are no longer
+/// wanted ([`extra_wanted`]), so that none takes a pipeline in play. A
+/// wake it got and did not use is passed on to a steady worker.
+fn next_extra(worker: usize) -> Option<Arc<Pending>> {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if !extra_wanted() {
+            drop(queue);
+            AVAILABLE.notify_one();
+            return None;
+        }
+        if let Some(p) = queue.pop(worker) {
+            return Some(p);
+        }
+        queue = AVAILABLE
+            .wait_timeout(queue, Duration::from_millis(100))
+            .map(|(q, _)| q)
+            .unwrap_or_else(|e| e.into_inner().0);
+    }
+}
+
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
@@ -2327,28 +2387,31 @@ fn next(worker: usize) -> Arc<Pending> {
 ///
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
-/// count, of which those past the first leave when the hold ends.
+/// count, of which those past the first wait aside when the hold ends and
+/// work again while the title waits for its second batch ([`extra_wanted`]).
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
-/// `low`, `medium`, `high`, `max` or a number.
+/// `low`, `medium`, `high`, `max` or a number. `LARP_PRELOAD_THREADS_MENU`
+/// (same values) then sets the count while held alone, never below the
+/// other: many for the first compilation, few in play.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let default = default_workers_for(logical, ram_gib);
-    let env_val = std::env::var("LARP_PRELOAD_THREADS")
-        .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
-        .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("low") => Some((logical / 4).max(1)),
-        Some("medium" | "med") => Some((logical / 2).max(2)),
-        Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
-        Some("max" | "full") => Some(logical.clamp(2, 32)),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
-        None => None,
+    let read = |names: &[&str]| -> Option<usize> {
+        let v = names.iter().find_map(|n| std::env::var(n).ok())?;
+        match v.trim().to_ascii_lowercase().as_str() {
+            "low" => Some((logical / 4).max(1)),
+            "medium" | "med" => Some((logical / 2).max(2)),
+            "high" => Some((logical * 3 / 4).clamp(2, 24)),
+            "max" | "full" => Some(logical.clamp(2, 32)),
+            n => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
+        }
     };
-    let (workers, while_held) = match asked {
+    let (workers, while_held) = match read(&["LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU"]) {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
+    let while_held = read(&["LARP_PRELOAD_THREADS_MENU"]).map_or(while_held, |n| n.max(workers));
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
@@ -2446,14 +2509,34 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    let mut parked = false;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
+                        // Those only the hold has wait aside in play and come
+                        // back for the second batch ([`extra_wanted`]).
+                        if leaves(i, steady, extra_wanted()) {
+                            if !parked {
+                                parked = true;
+                                // What it popped last is made: the shaders it
+                                // held go to the others (larp 1.3.1, #4434).
+                                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        if parked {
+                            parked = false;
+                            WORKERS.fetch_add(1, Ordering::Relaxed);
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let p = if i >= steady {
+                            match next_extra(i) {
+                                Some(p) => p,
+                                None => continue,
+                            }
+                        } else {
+                            next(i)
+                        };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2868,6 +2951,11 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
+    if shaders.iter().any(|s| crate::meshemu::pascal_left_out(&s.hash)) {
+        return Some(
+            "GPU hang (TEX LAYOUT) on cards without mesh shaders under the mesh shader patch (LARP_PASCAL_HANGS=1 keeps it)",
+        );
+    }
     None
 }
 
@@ -3227,6 +3315,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            ambient: None,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -3257,6 +3346,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            ambient: None,
         })
     }
 

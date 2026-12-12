@@ -1877,7 +1877,8 @@ mod tests {
         let by_key = |k: &str| SETTINGS.iter().find(|s| s.key == k).unwrap();
         assert_eq!(
             env_values(by_key("upscaler_mode")),
-            "native, ultra quality, quality, balanced, performance, ultra performance, or a number from 0.33 to 1"
+            // The GTX10 pack's 0.45 and 0.4 among them.
+            "native, ultra quality, quality, balanced, performance, 0.45, 0.4, ultra performance, or a number from 0.33 to 1"
         );
         assert_eq!(
             env_values(by_key("upscaler")),
