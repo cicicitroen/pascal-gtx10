@@ -866,6 +866,120 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 }
 
 #[cfg(test)]
+mod oversized_generation_tests {
+    use super::{downscaled, fitting_size, oversized_generation_warning, frames_generated, OUTPUT_SIZE, PRESENT_WINDOW};
+    use std::sync::atomic::Ordering;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn an_output_larger_than_its_window_names_the_downscale() {
+        // #2445: 4K frames in a 1440p window (a 1440p monitor's whole
+        // screen, or a 1440p window on a 4K monitor): two thirds each way,
+        // 56% more pixels made than shown.
+        let (kw, kh, surplus) = downscaled((3840, 2160), (2560, 1440)).unwrap();
+        assert!(close(kw, 2.0 / 3.0) && close(kh, 2.0 / 3.0) && close(surplus, 5.0 / 9.0));
+        let said = oversized_generation_warning((3840, 2160), (2560, 1440), OFFERED).unwrap();
+        assert!(
+            said.starts_with(
+                "frame generation is making 3840x2160 frames shown in a 2560x1440 window, which scales them down (to 67% of their width and 67% of their height): 56% of each generated frame's pixels"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("LARP_RESOLUTION=2560x1440"), "{said}");
+        // 4K in a 1080p window: three quarters.
+        assert!(close(
+            downscaled((3840, 2160), (1920, 1080)).unwrap().2,
+            0.75
+        ));
+    }
+
+    /// The resolution setting's choices (`larp_game::settings`).
+    const OFFERED: &[(u32, u32)] =
+        &[(3840, 2160), (5120, 1440), (3440, 1440), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
+
+    #[test]
+    fn the_advice_names_a_size_the_setting_takes_that_the_window_shows_whole() {
+        // A framed window on a 1440p screen: the client is not a size the
+        // setting takes, and 2560x1440 does not fit in it.
+        let said = oversized_generation_warning((3840, 2160), (2560, 1377), OFFERED).unwrap();
+        assert!(said.contains("LARP_RESOLUTION=1920x1080 or the F10 Resolution row (#2445)"), "{said}");
+        assert!(!said.contains("2560x1377 or"), "{said}");
+        // A 1366x768 screen: 1280x720.
+        let said = oversized_generation_warning((1920, 1080), (1366, 768), OFFERED).unwrap();
+        assert!(said.contains("LARP_RESOLUTION=1280x720"), "{said}");
+        // An exact fit is named as it is.
+        assert_eq!(fitting_size(OFFERED, (2560, 1440)), Some((2560, 1440)));
+        // A wide client takes the widest that fits, by pixels.
+        assert_eq!(fitting_size(OFFERED, (5120, 1440)), Some((5120, 1440)));
+    }
+
+    #[test]
+    fn a_window_no_offered_size_fits_in_is_told_so() {
+        let said = oversized_generation_warning((3840, 2160), (1000, 600), OFFERED).unwrap();
+        assert!(said.contains("No output size the title offers fits in this window"), "{said}");
+        assert!(!said.contains("LARP_RESOLUTION="), "{said}");
+        // Sizes not known yet: no number is named.
+        let said = oversized_generation_warning((3840, 2160), (2560, 1377), &[]).unwrap();
+        assert!(said.contains("a size no larger than the window: LARP_RESOLUTION or"), "{said}");
+    }
+
+    #[test]
+    fn a_stretched_window_scales_down_only_one_axis() {
+        // 4K stretched across a 5120x1440 ultrawide client: scaled up across
+        // (all its columns' samples shown), two thirds down.
+        let (kw, kh, surplus) = downscaled((3840, 2160), (5120, 1440)).unwrap();
+        assert!(close(kw, 1.0) && close(kh, 2.0 / 3.0) && close(surplus, 1.0 / 3.0));
+        let said = oversized_generation_warning((3840, 2160), (5120, 1440), OFFERED).unwrap();
+        assert!(
+            said.contains("(to 100% of their width and 67% of their height): 33%"),
+            "{said}"
+        );
+        // A 5120x1440 output in a 3440x1440 window: across only.
+        let (kw, kh, _) = downscaled((5120, 1440), (3440, 1440)).unwrap();
+        assert!(close(kw, 3440.0 / 5120.0) && close(kh, 1.0));
+    }
+
+    #[test]
+    fn an_output_that_fits_its_window_or_an_unknown_size_says_nothing() {
+        assert_eq!(downscaled((2560, 1440), (2560, 1440)), None);
+        // A 1440p output in a 4K window is scaled up: nothing to say.
+        assert_eq!(downscaled((2560, 1440), (3840, 2160)), None);
+        assert_eq!(downscaled((3840, 2160), (0, 0)), None);
+        assert_eq!(
+            oversized_generation_warning((1920, 1080), (2560, 1440), OFFERED),
+            None
+        );
+
+/// `frames_generated` is reached only after a frame is generated, so the
+    /// states where it must say nothing are the ones before that: no window,
+    /// no output size, and the once-per-run latch. The message itself is the
+    /// helper's, covered above and by the sizing tests.
+    #[test]
+    fn frames_generated_says_nothing_before_a_frame_is_generated() {
+        // Frame generation off, or asked for on a host with no generator: no
+        // frame is generated, so this is what a run in those states shows.
+        PRESENT_WINDOW.store(0, Ordering::Relaxed);
+        OUTPUT_SIZE.store(0, Ordering::Relaxed);
+        frames_generated();
+        frames_generated();
+
+        // A window with no output size yet (the swap chain not made).
+        PRESENT_WINDOW.store(1, Ordering::Relaxed);
+        OUTPUT_SIZE.store(0, Ordering::Relaxed);
+        frames_generated();
+
+        // The once-per-run latch: the counter moves, the warning is said at
+        // most once, and nothing here asserts on the log text.
+        OUTPUT_SIZE.store(((3840u64) << 32) | 2160, Ordering::Relaxed);
+        frames_generated();
+    }
+    }
+}
+
+#[cfg(test)]
 mod copy_runs_tests {
     use super::*;
 
@@ -988,6 +1102,7 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -1848,12 +1963,13 @@ pub(crate) fn removal_context() -> String {
         _ => "copying back what a submission wrote",
     };
     let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
+        RETIRED_QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
@@ -2273,6 +2389,37 @@ pub(crate) fn private_bytes() -> u64 {
     c.PagefileUsage as u64
 }
 
+/// The system's commit charge and its limit, in bytes (`CommitTotal` and
+/// `CommitLimit` of the performance information: the commit of every
+/// process together, and what the physical memory and the page files can
+/// back). One call, no walk; `None` when the system does not answer. Said
+/// beside [`private_bytes`] in the memory line, so the system's commit
+/// can be told from the process's own.
+pub(crate) fn system_commit() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
+    // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
+    if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        return None;
+    }
+    let page = info.PageSize as u64;
+    Some(((info.CommitTotal as u64).saturating_mul(page), (info.CommitLimit as u64).saturating_mul(page)))
+}
+
+/// The memory line's commit fields, appended after its other fields (tools
+/// read the line by its fields, so the earlier ones keep their words): the
+/// process's commit (its private bytes), then the system's commit and
+/// limit when the system said them.
+pub(crate) fn commit_fields(process: u64, system: Option<(u64, u64)>) -> String {
+    match system {
+        Some((used, limit)) => {
+            format!("; process commit {} MB; system commit {} of {} MB", process >> 20, used >> 20, limit >> 20)
+        }
+        None => format!("; process commit {} MB; system commit unknown", process >> 20),
+    }
+}
+
 /// The process's private memory that is in the PC's physical memory (the
 /// memory lines of the log; a walk of the working set, so off the frame's
 /// path: [`private_bytes`]). The private bytes are not that on
@@ -2614,19 +2761,6 @@ fn require_shader_caps(device: &ID3D12Device) {
             tracing::warn!(
                 "host device: {} support could not be read; continuing without startup refusal",
                 shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
-            );
-        }
-        // Pack GTX10: with the mesh shader patch (a GTX 10 card), the run goes
-        // on as in 1.2.3: the few pipelines that need SV_Barycentrics are
-        // refused one by one and the rest of the world draws.
-        RequiredShaderCaps::Refused {
-            missing_barycentrics,
-            missing_mesh_shaders,
-        } if crate::meshemu::patch() => {
-            tracing::warn!(
-                "host device: no {} on this card; the mesh shader patch is loaded, so the run goes on (the \
-                 pipelines that need them are refused one by one)",
-                shader_cap_names(missing_barycentrics, missing_mesh_shaders),
             );
         }
         RequiredShaderCaps::Refused {
@@ -3163,9 +3297,24 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // NVIDIA's graphics stages read user data at rows the driver cannot know
+        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
+        // `LARP_HOST_FLOAT` only acts there too.
+        let nvidia = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x10de);
+        larp_shader::emit::set_host_nvidia(nvidia);
+        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+            tracing::info!(
+                bits = larp_shader::emit::host_float_bits(),
+                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3194,35 +3343,81 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// The log's `gpu` line: the card the host device is on, as a report needs
+/// it: its name, its PCI ids, the driver's version as DXGI gives it (with
+/// NVIDIA's public number for it on an NVIDIA card), its own memory and the
+/// budget the system gives this process of it.
+fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
+    let driver = match driver {
+        Some(v) => {
+            let part = |shift: u32| (v >> shift) & 0xffff;
+            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            if vendor == 0x10de {
+                let public = Host::nvidia_driver_version_from_umd(v);
+                text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
+            }
+            text
+        }
+        None => "driver version not given by the system".to_owned(),
+    };
+    let budget = match budget_mb {
+        Some(mb) => format!("the system's budget for this process {mb} MB"),
+        None => "budget not given by the system".to_owned(),
+    };
+    format!(
+        "gpu            {name} (vendor {vendor:#06x}, device {device:#06x}), {driver}, {own_mb} MB of its own memory, {budget}"
+    )
+}
+
+/// Says [`card_line`] for the host device's adapter in the log's summary
+/// lines, and keeps it for the summary a crashed run ends with.
+fn say_card(adapter: Option<&IDXGIAdapter3>) {
+    // SAFETY: plain queries of a live adapter that fill our structures.
+    let line = adapter.and_then(|adapter| unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let budget = adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+            .is_ok()
+            .then_some(own.Budget >> 20);
+        Some(card_line(
+            name.trim(),
+            desc.VendorId,
+            desc.DeviceId,
+            driver,
+            (desc.DedicatedVideoMemory >> 20) as u64,
+            budget,
+        ))
+    });
+    let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
+    larp_core::runinfo::set("gpu", line["gpu".len()..].trim_start());
+    println!("{line}");
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_line_names_the_card_its_driver_and_its_memory() {
+    assert_eq!(
+        card_line("NVIDIA GeForce RTX 5060 Laptop GPU", 0x10de, 0x2d19, Some(0x0020_0000_000f_23b8), 7899, Some(7131)),
+        "gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA \
+         591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB"
+    );
+    assert_eq!(
+        card_line("AMD Radeon RX 7800 XT", 0x1002, 0x747e, None, 16_368, None),
+        "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
+         16368 MB of its own memory, budget not given by the system"
+    );
+}
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
-    // The card `LARP_ADAPTER` names, else the one with the most memory of its
-    // own: on a PC with two cards Windows' high-performance order can put the
-    // small one driving the monitor first (ported from AMRIATO).
-    if let Some((adapter, name, own)) = larp_shader::emit::host::hardware_adapter() {
-        let mut candidate: Option<ID3D12Device> = None;
-        let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
-            .and_then(|()| candidate.ok_or_else(windows::core::Error::empty))
-            .and_then(|dev| enhanced_barriers(&dev).map(|()| dev));
-        match created {
-            Ok(dev) => {
-                tracing::info!(
-                    adapter = %name,
-                    own_memory_mb = own >> 20,
-                    "host device on the card with the most memory of its own (LARP_ADAPTER names another)"
-                );
-                return Ok(dev);
-            }
-            Err(e) => {
-                tracing::info!(adapter = %name, error = %e, "host device: LARP_ADAPTER card refused");
-                last_err = Some(e);
-            }
-        }
-    }
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
         while let Ok(adapter) = unsafe {
@@ -7719,7 +7914,7 @@ impl Host {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
             let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
-            tracing::info!(supported = mesh, emulated = crate::meshemu::patch(), "host device: mesh shaders");
+            tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
         })
     }
@@ -8319,6 +8514,7 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
+        crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
         }
@@ -8633,11 +8829,9 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
-        for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
-            }
-        }
+        retire_unique_upload_buffers(
+            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+        );
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -8789,17 +8983,14 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
-        }
+        retire_unique_upload_buffers(buffers);
         drop(seen);
         drop(ops);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+        let slots = crate::texevents::slots_showing_batch(&handles);
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
     }
 
@@ -10741,11 +10932,11 @@ impl Host {
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
         late_threads();
+        self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, 1);
-        self.sweep(&mut submitted, true);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number);
@@ -10794,10 +10985,10 @@ impl Host {
         number
     }
 
-    /// Runs [`sweep`] under the submission lock (`_submitted`) before a
-    /// submission counts as started: immediately when no flights are in the
-    /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air.
-    fn sweep(&self, _submitted: &mut [u64; 2], late: bool) {
+    /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
+    /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
+    /// while flights stay in the air.
+    fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -10809,8 +11000,11 @@ impl Host {
         // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
         // retirement (`retire_release`).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
+            && let Some(_guard) = try_enter_sweep(&SWEEPING)
+        {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -10845,7 +11039,6 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        let active = enter_submit_guard();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -10853,6 +11046,10 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        self.sweep(late);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
+        let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -10891,8 +11088,6 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        self.sweep(&mut submitted, late);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -11908,50 +12103,6 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            // Pack GTX10: what the list held, to name the invalid command
-            // (with LARP_D3D12_DRED=1 every command, or every title program,
-            // is noted).
-            {
-                let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
-                let pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                // SAFETY: a plain query of our list.
-                let kind = unsafe { self.list.GetType() }.0;
-                tracing::error!(commands = notes.len(), kind, "list that did not close: pipelines {pipelines:?}");
-                // Pack GTX10: whose DispatchMesh (slot 79) the list calls: D3D12Core.dll
-                // rather than meshemu's d3d12.dll is a list meshemu did not hook.
-                {
-                    use windows_sys::Win32::System::LibraryLoader::{
-                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
-                        GetModuleHandleExW,
-                    };
-                    let name = |p: *const std::ffi::c_void| -> String {
-                        let mut m = std::ptr::null_mut();
-                        // SAFETY: a lookup of the module holding the address.
-                        if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, p.cast(), &mut m) } == 0 {
-                            return format!("{p:?}");
-                        }
-                        let mut buf = [0u16; 260];
-                        // SAFETY: a buffer of its size.
-                        let n = unsafe { GetModuleFileNameW(m, buf.as_mut_ptr(), 260) } as usize;
-                        format!("{}+{:#x}", String::from_utf16_lossy(&buf[..n]), p as usize - m as usize)
-                    };
-                    let slots = |raw: *mut std::ffi::c_void| -> String {
-                        // SAFETY: a live COM object: its first word is its vtable.
-                        let vt = unsafe { *(raw as *const *const *const std::ffi::c_void) };
-                        // SAFETY: a command list vtable has these slots.
-                        let (s79, s80, s12) = unsafe { (*vt.add(79), *vt.add(80), *vt.add(12)) };
-                        format!("obj {raw:?} vtable {vt:?} DispatchMesh {} Barrier {} DrawInstanced {}", name(s79), name(s80), name(s12))
-                    };
-                    tracing::error!("list that did not close, as held: {}", slots(self.list.as_raw()));
-                    if let Ok(l6) = self.list.cast::<ID3D12GraphicsCommandList6>() {
-                        tracing::error!("list that did not close, as List6: {}", slots(l6.as_raw()));
-                    }
-                }
-                let from = notes.len().saturating_sub(600);
-                for (n, note) in notes.iter().enumerate().skip(from) {
-                    tracing::error!("list that did not close, command {n}: {}", note.0.chars().take(4000).collect::<String>());
-                }
-            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -12423,15 +12574,7 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if !dred_on() {
-            // Pack GTX10 (diagnostics): LARP_GTX10_NOTES=1 keeps the texts
-            // without markers, for the dump of a list that does not close.
-            if std::env::var_os("LARP_GTX10_NOTES").is_some() {
-                let what = what();
-                crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-                self.notes.lock().unwrap_or_else(|e| e.into_inner()).push((what, range));
-            } else {
-                crate::capture::op(std::ptr::from_ref(self) as usize, what);
-            }
+            crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
         {
@@ -14224,8 +14367,9 @@ pub(crate) fn on_wine() -> bool {
 }
 
 /// Copies host memory into title memory after a submission (what shaders
-/// wrote), leaving pages that are not mapped alone.
-pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+/// wrote), leaving pages that are not mapped alone. Whether every byte was
+/// written: if not, a 4 KiB piece or more was not (others may have been).
+pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
@@ -14259,17 +14403,20 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
     if len == 0 || write(dst as usize, len) {
-        return;
+        return true;
     }
+    let mut all = true;
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 if !write(at, n) {
+                    all = false;
                     crate::shadow::race(7, || format!("our write into title memory at {at:#x}+{n:#x} failed"));
                 }
             });
         }
     });
+    all
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -14450,6 +14597,123 @@ fn buffers() -> u32 {
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The swap chain's window (its `HWND`), 0 before the swap chain is made.
+static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The swap chain's size now, `w << 32 | h`: set where it is made and at
+/// every resize.
+static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How an `output`-sized picture is shown in a `client`-sized window, if it
+/// is scaled down there along either axis: the scale of each axis (at most
+/// 1, what is kept of its samples) and the share of the picture's pixels
+/// beyond what the window shows, 1 - kept width x kept height. The swap
+/// chain resamples its whole picture into the client area
+/// (`DXGI_SCALING_STRETCH`, the default), each axis by itself: nothing is cut
+/// off, but along an axis it scales down, fewer samples are shown than were
+/// made. A 3840x2160 picture in a 5120x1440 window is scaled up across and
+/// to two thirds down: a third more pixels made than shown.
+fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64, f64, f64)> {
+    let (ow, oh) = output;
+    let (cw, ch) = client;
+    if ow == 0 || oh == 0 || cw == 0 || ch == 0 || (ow <= cw && oh <= ch) {
+        return None;
+    }
+    let kept = |c: u32, o: u32| (f64::from(c) / f64::from(o)).min(1.0);
+    let (kw, kh) = (kept(cw, ow), kept(ch, oh));
+    Some((kw, kh, 1.0 - kw * kh))
+}
+
+/// The largest of the `offered` output sizes (by pixels) that a `client`-sized
+/// window shows whole, if one does.
+fn fitting_size(offered: &[(u32, u32)], client: (u32, u32)) -> Option<(u32, u32)> {
+    offered
+        .iter()
+        .copied()
+        .filter(|&(w, h)| w > 0 && h > 0 && w <= client.0 && h <= client.1)
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+}
+
+/// The warning for frame generation making `output`-sized frames shown in a
+/// `client`-sized window, if it scales them down (#2445). Its advice names
+/// a size the resolution setting takes (`offered`, its choices): the
+/// largest the window shows whole, or that none does. A window's client
+/// area is seldom one of them (a framed window is the screen less its
+/// title bar), and `LARP_RESOLUTION` refuses other sizes.
+fn oversized_generation_warning(output: (u32, u32), client: (u32, u32), offered: &[(u32, u32)]) -> Option<String> {
+    let (kw, kh, surplus) = downscaled(output, client)?;
+    let advice = match fitting_size(offered, client) {
+        Some((w, h)) => format!("Set the output to a size the window shows whole: LARP_RESOLUTION={w}x{h} or the F10 Resolution row"),
+        None if offered.is_empty() => "Set the output to a size no larger than the window: LARP_RESOLUTION or the F10 Resolution row".to_owned(),
+        None => "No output size the title offers fits in this window: make the window larger, or use borderless or fullscreen".to_owned(),
+    };
+    Some(format!(
+        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. {advice} (#2445)",
+        output.0,
+        output.1,
+        client.0,
+        client.1,
+        kw * 100.0,
+        kh * 100.0,
+        surplus * 100.0,
+    ))
+}
+
+/// The client area of window `hwnd` in its own pixels (as the swap chain's
+/// are, whatever DPI awareness the process declared), if it can be read.
+fn client_size(hwnd: isize) -> Option<(u32, u32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    let mut rect = RECT::default();
+    // SAFETY: plain queries; the window may be gone, which only fails them.
+    let read = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let read = GetClientRect(HWND(hwnd as *mut std::ffi::c_void), &mut rect).is_ok();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        read
+    };
+    read.then(|| {
+        (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        )
+    })
+}
+
+/// Called when frame generation made a frame: once a run, warns if the
+/// swap chain is larger than the window it is shown in
+/// ([`oversized_generation_warning`]), the window read every 256th frame
+/// (it may be resized, or made the whole screen, while frames are made).
+pub(crate) fn frames_generated() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.load(Ordering::Relaxed) || !CALLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(256) {
+        return;
+    }
+    let (hwnd, size) = (
+        PRESENT_WINDOW.load(Ordering::Relaxed),
+        OUTPUT_SIZE.load(Ordering::Relaxed),
+    );
+    if hwnd == 0 || size == 0 {
+        return;
+    }
+    let output = ((size >> 32) as u32, size as u32);
+    if let Some(warning) =
+        client_size(hwnd).and_then(|client| oversized_generation_warning(output, client, crate::output_mode::output_sizes()))
+        && !SAID.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!("{warning}");
+    }
+}
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
@@ -14822,6 +15086,7 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -15006,12 +15271,15 @@ impl Meter {
                 busy = busy_text(busy),
             );
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
-                tracing::info!("{}", card_memory_line(groups));
+                let line = card_memory_line(groups);
+                // Kept for the summary a crashed run ends with.
+                larp_core::runinfo::set("card memory", line.trim_start());
+                tracing::info!("{line}");
             }
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
-            crate::draw::shadow_line(line_frames);
+            crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -15636,6 +15904,23 @@ mod meter_tests {
     }
 
     #[test]
+    fn the_memory_line_ends_with_the_process_commit_then_the_system_commit() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(
+            commit_fields(mb(6_144), Some((mb(21_500), mb(26_169)))),
+            "; process commit 6144 MB; system commit 21500 of 26169 MB"
+        );
+        assert_eq!(commit_fields(mb(6_144), None), "; process commit 6144 MB; system commit unknown");
+    }
+
+    #[test]
+    fn the_process_and_system_commit_are_read() {
+        assert!(private_bytes() > 0);
+        let (used, limit) = system_commit().expect("the system's commit");
+        assert!(used > 0 && used <= limit, "{used} of {limit}");
+    }
+
+    #[test]
     #[ignore = "requires a D3D12 adapter"]
     fn the_card_memory_line_follows_the_frame_line_at_info() {
         let _serial = serial();
@@ -15836,6 +16121,22 @@ mod present_back_transitions_tests {
     }
 }
 
+fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
+    if flag.swap(true, Ordering::Acquire) {
+        None
+    } else {
+        Some(SweepGuard(flag))
+    }
+}
+
+struct SweepGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod execute_own_retirement_tests {
     use std::collections::BTreeSet;
@@ -15963,10 +16264,12 @@ mod execute_own_retirement_tests {
         retire_release(64, FlagOnDrop(retired_release.clone()));
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
+        assert!(removal_context().contains("retirement entries queued for numbered submissions now 0;"));
 
         // Advancing `STARTED` to 11 drains pending items and stamps them 11.
         assert_eq!(guard.advance_started(), 11);
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+        assert!(removal_context().contains("retirement entries queued for numbered submissions now 2;"));
 
         // `bury(10)` must keep items stamped for submission 11; `bury(11)` drops them.
         bury(10);
@@ -15977,6 +16280,7 @@ mod execute_own_retirement_tests {
         bury(11);
         assert!(retired.load(Ordering::SeqCst));
         assert!(wait_for_flag(&retired_release));
+        assert!(removal_context().contains("retirement entries queued for numbered submissions now 0;"));
 
         // Unwind inside guarded scope releases pending items without stranding when idle.
         let unwound = Arc::new(AtomicBool::new(false));
@@ -16859,6 +17163,111 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
+    fn sweep_guard_rejects_concurrent_reentry_and_unwinds_cleanly() {
+        let flag = AtomicBool::new(false);
+        {
+            let first = try_enter_sweep(&flag);
+            assert!(first.is_some());
+            assert!(flag.load(Ordering::Acquire));
+            // Concurrent second sweep skips non-blocking rather than stalling.
+            assert!(try_enter_sweep(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = try_enter_sweep(&flag).expect("flag should be free");
+            panic!("simulated panic in sweep");
+        }));
+        assert!(panicked.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(try_enter_sweep(&flag).is_some());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_submit_lock_narrowing() {
+        use std::hint::black_box;
+        use std::sync::{Barrier, Mutex};
+        use std::time::{Duration, Instant};
+
+        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
+            samples.sort_unstable();
+            let pick = |pct: usize| -> f64 {
+                let idx = (samples.len() - 1) * pct / 100;
+                samples[idx] as f64 / 1000.0
+            };
+            (pick(50), pick(95), pick(99))
+        }
+
+        const ROUNDS: usize = 120;
+        let mut old_samples = Vec::with_capacity(ROUNDS);
+        let mut new_samples = Vec::with_capacity(ROUNDS);
+        let mut skipped_reentries = 0usize;
+
+        // Baseline: sweep runs while holding `submitted.lock()`.
+        for _ in 0..ROUNDS {
+            let submitted = Arc::new(Mutex::new(0usize));
+            let entered = Arc::new(Barrier::new(2));
+            let sweeper = {
+                let submitted = Arc::clone(&submitted);
+                let entered = Arc::clone(&entered);
+                std::thread::spawn(move || {
+                    let _g = submitted.lock().unwrap();
+                    entered.wait();
+                    std::thread::sleep(Duration::from_micros(200));
+                })
+            };
+            entered.wait();
+            let t0 = Instant::now();
+            let mut s = submitted.lock().unwrap();
+            *s += 1;
+            black_box(*s);
+            drop(s);
+            old_samples.push(t0.elapsed().as_nanos() as u64);
+            sweeper.join().unwrap();
+        }
+
+        // Patched: sweep runs outside `submitted.lock()` behind `try_enter_sweep`.
+        for _ in 0..ROUNDS {
+            let submitted = Arc::new(Mutex::new(0usize));
+            let sweeping = Arc::new(AtomicBool::new(false));
+            let entered = Arc::new(Barrier::new(2));
+            let done = Arc::new(Barrier::new(2));
+            let sweeper = {
+                let sweeping = Arc::clone(&sweeping);
+                let entered = Arc::clone(&entered);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let _guard = try_enter_sweep(&sweeping).expect("sweep flag free");
+                    entered.wait();
+                    std::thread::sleep(Duration::from_micros(200));
+                    done.wait();
+                })
+            };
+            entered.wait();
+            if try_enter_sweep(&sweeping).is_none() {
+                skipped_reentries += 1;
+            }
+            let t0 = Instant::now();
+            let mut s = submitted.lock().unwrap();
+            *s += 1;
+            black_box(*s);
+            drop(s);
+            new_samples.push(t0.elapsed().as_nanos() as u64);
+            done.wait();
+            sweeper.join().unwrap();
+        }
+
+        let (op50, op95, op99) = percentiles_us(&mut old_samples);
+        let (np50, np95, np99) = percentiles_us(&mut new_samples);
+        println!(
+            "synthetic_ab_submit_lock_narrowing ({ROUNDS} rounds, 200us simulated sweep): \
+             old_hold_lock p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs=0 bytes=0 | \
+             new_outside_lock p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs=0 bytes=0 skipped_reentries={skipped_reentries}"
+        );
+    }
+
+    #[test]
     fn stamp_ready_retirements_drops_immediately_when_finished_already_caught_up() {
         let _state = StateGuard::enter(80, 80);
         let dropped_retired = Arc::new(AtomicBool::new(false));
@@ -16986,6 +17395,10 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    OUTPUT_SIZE.store(
+                        u64::from(width) << 32 | u64::from(height),
+                        Ordering::Relaxed,
+                    );
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -17198,13 +17611,29 @@ impl Host {
                 if known {
                     let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
                     let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+                    tracing::info!(
+                        "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
+                        if width > mw || height > mh {
+                            " (larger than the monitor: scaled down to show)"
+                        } else {
+                            ""
+                        }
+                    );
                     width > mw || height > mh
                 } else {
                     false
                 }
             };
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            PRESENT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+            OUTPUT_SIZE.store(
+                u64::from(width) << 32 | u64::from(height),
+                Ordering::Relaxed,
+            );
+            TEARING.store(
+                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
+                Ordering::Relaxed,
+            );
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -17493,12 +17922,15 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+            .is_some_and(|d| {
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
+            })
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -17988,6 +18420,41 @@ impl Host {
         Some((buffer, heap))
     }
 
+    /// A heap of `bytes` in the card's memory for buffers only, made zeroed,
+    /// counted in `pool` (`crate::hostmem`) until the host destroys it: for
+    /// buffers placed in it by its maker ([`Host::uav_buffer_from`],
+    /// [`Host::owned_title_buffer`]).
+    #[track_caller]
+    pub(crate) fn buffer_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+        crate::made::at("card heap", bytes);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(bytes, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        match made.as_ref().ok().and(heap) {
+            Some(heap) => {
+                crate::hostmem::heap(pool, &heap);
+                // As the shader-writable buffers placed in it would be, committed.
+                crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+                Some(heap)
+            }
+            None => {
+                tracing::warn!(error = ?made.err(), bytes, "host buffers: no heap in the card's memory for buffers");
+                None
+            }
+        }
+    }
+
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
     /// `from` (a multiple of 64 KiB) of `heap`, a heap of
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
@@ -18246,74 +18713,7 @@ pub fn set_borderless(on: bool) -> bool {
     }
 }
 
-/// The borderless window over its monitor again ([`refit_borderless`]).
-const WM_APP_REFIT: u32 = 0x8000 + 0x4E;
-
-/// A borderless window the title resized (its settings fit the window to
-/// the work area at the picture's aspect: 1813x1020 beside the taskbar on a
-/// 1920x1080 screen at 125 %) covers its monitor again, as it did. At most
-/// a few times a run, so that a title that insists is not fought forever.
-fn refit_borderless(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    let topmost = match WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        Some(w) if w.hwnd == hwnd.0 as usize => w.topmost,
-        _ => return,
-    };
-    // SAFETY: our caller's window, on its own thread; plain calls on it.
-    unsafe {
-        // Minimized (or hidden) is no resize of the title's: it covers its
-        // monitor again once shown.
-        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
-            return;
-        }
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let mut now = RECT::default();
-        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-            || GetWindowRect(hwnd, &mut now).is_err()
-        {
-            return;
-        }
-        let m = monitor.rcMonitor;
-        // As [`switch_borderless`] made it: a pixel short where it keeps
-        // composed flip (topmost then).
-        let h = if topmost { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
-        if now.left == m.left && now.top == m.top && now.right - now.left == m.right - m.left && now.bottom - now.top == h {
-            return;
-        }
-        static REFITS: AtomicU32 = AtomicU32::new(0);
-        if REFITS.fetch_add(1, Ordering::Relaxed) >= 8 {
-            return;
-        }
-        let z_after = if topmost { HWND_TOPMOST } else { HWND_TOP };
-        let _ = SetWindowPos(hwnd, Some(z_after), m.left, m.top, m.right - m.left, h, SWP_NOOWNERZORDER | SWP_NOACTIVATE);
-        tracing::info!(
-            was_width = now.right - now.left,
-            was_height = now.bottom - now.top,
-            width = m.right - m.left,
-            height = h,
-            "display mode: the title resized the borderless window; it covers its monitor again"
-        );
-    }
-}
-
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    if message == WM_APP_REFIT {
-        refit_borderless(HWND(hwnd));
-        return true;
-    }
-    // Resized while borderless (not by Alt+Enter, which takes the window
-    // out of [`WINDOWED`] first): checked once the move is done, on the
-    // window's thread, after this message.
-    if message == WM_WINDOWPOSCHANGED
-        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
-        && WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.hwnd == hwnd as usize)
-    {
-        // SAFETY: a plain post to this window.
-        unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd)), WM_APP_REFIT, WPARAM(0), LPARAM(0));
-        }
-        return false;
-    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
@@ -19391,6 +19791,36 @@ pub(crate) mod pix_test_support {
     }
 }
 
+/// Whether an adapter with this vendor id and description is AMD's
+/// (`VendorId == 0x1002`). Under Wine, DXVK's DXGI reports an NVIDIA card with
+/// AMD's vendor id unless NVAPI is enabled (`dxgi.hideNvidiaGpu`); the
+/// description keeps the card's name, so such a card is not taken for AMD.
+fn amd_adapter(vendor: u32, description: &str) -> bool {
+    vendor == 0x1002 && !description.to_ascii_uppercase().contains("NVIDIA")
+}
+
+#[cfg(test)]
+mod amd_adapter_tests {
+    use super::amd_adapter;
+
+    #[test]
+    fn an_amd_card_is_amd() {
+        assert!(amd_adapter(0x1002, "AMD Radeon RX 5700 XT"));
+    }
+
+    #[test]
+    fn an_nvidia_card_dxvk_reports_with_amds_vendor_id_is_not_amd() {
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce GTX 1080 Ti"));
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce RTX 4070"));
+    }
+
+    #[test]
+    fn other_vendors_are_not_amd() {
+        assert!(!amd_adapter(0x10de, "NVIDIA GeForce RTX 4070"));
+        assert!(!amd_adapter(0x8086, "Intel(R) Arc(TM) A770 Graphics"));
+    }
+}
+
 #[cfg(test)]
 mod nvidia_driver_version_tests {
     use super::Host;
@@ -19455,5 +19885,67 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+/// Deduplicates upload buffers by key and sums each unique buffer's width once.
+fn dedup_buffers_by_key<T>(
+    buffers: impl IntoIterator<Item = T>,
+    mut key_of: impl FnMut(&T) -> usize,
+    mut bytes_of: impl FnMut(&T) -> usize,
+) -> (Vec<T>, usize) {
+    let mut seen = FastSet::default();
+    let mut unique = Vec::new();
+    let mut total_bytes = 0usize;
+    for buffer in buffers {
+        if seen.insert(key_of(&buffer)) {
+            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
+            unique.push(buffer);
+        }
+    }
+    (unique, total_bytes)
+}
+
+/// Deduplicates upload `ID3D12Resource` handles by raw COM pointer and retires
+/// them in one `retire_release` batch weighted by unique buffer bytes.
+fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
+    let (unique, bytes) = dedup_buffers_by_key(
+        buffers,
+        |b| b.as_raw() as usize,
+        |b| {
+            // SAFETY: live D3D12 buffer resource.
+            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
+        },
+    );
+    if !unique.is_empty() {
+        retire_release(bytes, unique);
+    }
+}
+
+#[cfg(test)]
+mod mips_retire_batch_tests {
+    use super::dedup_buffers_by_key;
+
+    #[test]
+    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Buf {
+            ptr: usize,
+            bytes: usize,
+        }
+
+        let arena_a = Buf { ptr: 0x1000, bytes: 32 << 20 };
+        let own_b = Buf { ptr: 0x2000, bytes: 12 << 20 };
+        let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
+
+        let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
+        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
+
+        assert_eq!(unique, vec![arena_a, own_b, arena_c]);
+        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
+
+        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
+        assert!(empty.is_empty());
+        assert_eq!(empty_bytes, 0);
     }
 }
