@@ -135,6 +135,8 @@ pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
 
 /// The jobs of one pass.
 const JOBS: u32 = 256;
+/// One Pascal warp per group. Keep in sync with SOURCE's numthreads.
+const THREADS: u32 = 32;
 /// The bytes of its table in upload memory: the count, 12 bytes of
 /// nothing, then 16 a job.
 const TABLE: u64 = 16 + 16 * JOBS as u64;
@@ -163,7 +165,7 @@ uint load(uint source, uint at) {
     if (source == 2) return src2[at];
     return src3[at];
 }
-[numthreads(64, 1, 1)]
+[numthreads(32, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint count = jobs[0];
     if (id.x >= count) {
@@ -336,7 +338,7 @@ impl Batch {
             }
             l.SetComputeRootShaderResourceView(4, jobs_gpu);
             l.SetComputeRootUnorderedAccessView(5, out);
-            l.Dispatch(JOBS / 64, 1, 1);
+            l.Dispatch(JOBS / THREADS, 1, 1);
         }
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
         let passes = PASSES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -389,7 +391,7 @@ impl Batch {
 
 #[cfg(test)]
 mod tests {
-    use super::{JOBS, PASCAL_HANGS, SLOT, TABLE};
+    use super::{JOBS, PASCAL_HANGS, SLOT, SOURCE, TABLE, THREADS};
 
     #[test]
     fn the_hangs_are_shader_hashes() {
@@ -401,7 +403,8 @@ mod tests {
 
     #[test]
     fn a_pass_covers_its_table() {
-        assert_eq!(JOBS % 64, 0);
+        assert_eq!(JOBS % THREADS, 0);
+        assert!(SOURCE.contains(&format!("[numthreads({THREADS}, 1, 1)]")));
         assert_eq!(TABLE, 16 + 16 * u64::from(JOBS));
         assert_eq!(SLOT, 16);
     }
