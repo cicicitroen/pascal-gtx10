@@ -14,6 +14,7 @@
 //!       ops. <out>/stamp.txt (pak size and time, converter build) skips the whole scan when unchanged.
 
 mod dxc;
+mod incremental;
 mod ir;
 mod pak;
 
@@ -38,7 +39,8 @@ fn read(path: &Path) -> ir::R<Vec<u8>> {
 }
 
 fn write(path: &Path, data: impl AsRef<[u8]>) -> ir::R<()> {
-    fs::write(path, data).map_err(|e| ConvertError(format!("{}: {e}", path.display())))
+    let tmp = with_ext(path, &format!(".{}.part", std::process::id()));
+    fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, path)).map_err(|e| ConvertError(format!("{}: {e}", path.display())))
 }
 
 fn with_ext(p: &Path, ext: &str) -> PathBuf {
@@ -72,7 +74,17 @@ fn vs_mode_why(e: &ConvertError) -> String {
 // convert: the dumped pairs (convert.py main)
 // ------------------------------------------------------------------------------------------------
 
+// Owned only until the Corner pass of this same pair. Never share across jobs.
+struct PairIr {
+    mesh: String,
+    pixel: Option<String>,
+}
+
 fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir::R<String> {
+    convert_pair_with_ir(dxc, dump, cache, ms, ps, &mut None)
+}
+
+fn convert_pair_with_ir(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str, prepared: &mut Option<PairIr>) -> ir::R<String> {
     let pair = format!("{ms}_{ps}");
     let vs_out = cache.join(format!("{pair}.vs10.dxil"));
     if vs_out.exists() {
@@ -145,6 +157,9 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
     }
     write(&cache.join(format!("{pair}.meta10")), meta.file())?;
     fs::rename(&tmp, &vs_out).map_err(err)?; // last: its presence marks the pair as converted
+    if vs_mode {
+        *prepared = Some(PairIr { mesh: ms_ll, pixel: ps_ll });
+    }
     Ok(if vs_mode {
         format!("  {pair}: VS mode (mesh shader as vertex shader, index-only CS), maxGroups {}{}", meta.max_groups,
                 if taken { " [per-thread wave reads taken as uniform]" } else { "" })
@@ -205,6 +220,10 @@ const CORNER_REV: u32 = 3;
 /// <pair>.cv11.dxil and <pair>.meta11 (in `out`) for a pair that `cache` holds a VS mode conversion of, or
 /// <pair>.cv11.no with the reason. Empty when there was nothing to do.
 fn corner_pair(dxc: &Dxc, dump: &Path, cache: &Path, out: &Path, ms: &str, ps: &str) -> ir::R<String> {
+    corner_pair_with_ir(dxc, dump, cache, out, ms, ps, None)
+}
+
+fn corner_pair_with_ir(dxc: &Dxc, dump: &Path, cache: &Path, out: &Path, ms: &str, ps: &str, prepared: Option<PairIr>) -> ir::R<String> {
     let pair = format!("{ms}_{ps}");
     let cv = out.join(format!("{pair}.cv11.dxil"));
     let no = out.join(format!("{pair}.cv11.no"));
@@ -226,8 +245,13 @@ fn corner_pair(dxc: &Dxc, dump: &Path, cache: &Path, out: &Path, ms: &str, ps: &
     if meta.split_whitespace().nth(2) != Some("0") {
         return refuse("not a VS mode pair".into());
     }
-    let ms_ll = ir::lower_native16(&disassemble(dxc, &read(&dump.join(format!("{ms}.ms.dxil")))?)?)?;
-    let ms_ll = if env_set("MESHEMU_EXACT") { ir::unfuse_mad(&ms_ll) } else { ms_ll };
+    let (ms_ll, pixel) = match prepared {
+        Some(ir) => (ir.mesh, ir.pixel),
+        None => {
+            let ll = ir::lower_native16(&disassemble(dxc, &read(&dump.join(format!("{ms}.ms.dxil")))?)?)?;
+            (if env_set("MESHEMU_EXACT") { ir::unfuse_mad(&ll) } else { ll }, None)
+        }
+    };
     if let Some(why) = ir::corner_blocker(&ms_ll)? {
         return refuse(why);
     }
@@ -245,8 +269,15 @@ fn corner_pair(dxc: &Dxc, dump: &Path, cache: &Path, out: &Path, ms: &str, ps: &
             }
         };
         if ps != "none" {
-            let ps_ll = ir::remove_barycentrics(&disassemble(dxc, &read(&dump.join(format!("{ps}.ps.dxil")))?)?)?;
-            let problems = ir::check_linkage(&disassemble(dxc, &vs)?, &ps_ll);
+            let loaded;
+            let ps_ll = match pixel.as_deref() {
+                Some(ll) => ll,
+                None => {
+                    loaded = ir::remove_barycentrics(&disassemble(dxc, &read(&dump.join(format!("{ps}.ps.dxil")))?)?)?;
+                    &loaded
+                }
+            };
+            let problems = ir::check_linkage(&disassemble(dxc, &vs)?, ps_ll);
             if !problems.is_empty() {
                 return Err(ConvertError(format!("VS/PS linkage mismatch: {}", problems.join("; "))));
             }
@@ -614,6 +645,11 @@ fn main() {
                  precache <game dir> <out dir> [--lower16] [--jobs N] | corner <dump> <cache> [--out <dir>] [--jobs N] [--limit N] | \
                  all <dump> <new cache> [--jobs N] [--limit N]";
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["serve", dump, cache] => {
+            let jobs = std::env::var("MESHEMU_WORKERS").ok()
+                .and_then(|x| x.parse::<usize>().ok()).unwrap_or(2).clamp(1, 6);
+            incremental::serve(Path::new(dump), Path::new(cache), jobs)
+        }
         ["--opt", src, dst] => {
             let name = Path::new(src).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
             let r = Dxc::load(&exe_dir()).map_err(ConvertError)

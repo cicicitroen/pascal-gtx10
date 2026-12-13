@@ -6,6 +6,7 @@
 #include <dxguids/dxguids.h>  // __uuidof for MinGW (DirectX-Headers)
 #endif
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <cctype>
 #include <cstring>
@@ -624,6 +625,8 @@ static EmuPso* FindEmu(ID3D12PipelineState* pso) {
 static std::mutex g_convMu;
 static bool g_convRunning = false, g_convPending = false;
 
+#include "mesh-paths.h"
+
 static bool HaveConvExe() {
     return GetFileAttributesW((g_dir + L"tools\\meshemu-conv.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
@@ -666,7 +669,7 @@ static DWORD RunConvertTool(const std::wstring& args, DWORD priority) {
 
 static void RunConverter() {
     ULONGLONG t0 = GetTickCount64();
-    DWORD code = RunConvertTool(L"\"" + g_dir + L"dump\" \"" + g_dir + L"cache\"", BELOW_NORMAL_PRIORITY_CLASS);
+    DWORD code = RunConvertTool(L"\"" + g_meshDump + L"\" \"" + g_meshCache + L"\"", BELOW_NORMAL_PRIORITY_CLASS);
     if (code != ~0u)
         Log("converter finished (exit %lu, %llu ms)", code, (unsigned long long)(GetTickCount64() - t0));
 }
@@ -826,9 +829,9 @@ static bool SkipMatch(const std::string& id) { return IdMatch(g_skipIds, id); }
 
 static void MaybeDump(const std::string& id, const D3D12_SHADER_BYTECODE* bc, const char* stage) {
     if (!g_dumpOn.load() || id.empty() || !bc || !IdMatch(g_dumpIds, id)) return;
-    CreateDirectoryW((g_dir + L"dump").c_str(), nullptr);
-    CreateDirectoryW((g_dir + L"dump\\gp").c_str(), nullptr);
-    if (WriteFileBytes(g_dir + L"dump\\gp\\" + Widen(id) + L"." + Widen(stage) + L".dxil", bc->pShaderBytecode,
+    CreateDirectoryW((g_meshDump).c_str(), nullptr);
+    CreateDirectoryW((g_meshDump + L"\\gp").c_str(), nullptr);
+    if (WriteFileBytes(g_meshDump + L"\\gp\\" + Widen(id) + L"." + Widen(stage) + L".dxil", bc->pShaderBytecode,
                        bc->BytecodeLength))
         Log("dump list: wrote %s.%s.dxil (%zu bytes)", id.c_str(), stage, (size_t)bc->BytecodeLength);
 }
@@ -1066,11 +1069,11 @@ static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
     std::lock_guard<std::mutex> lk(g_lower16Mu);
     std::string id = ShaderId(bc);
     if (ReadFileBytes(g_dir + L"precache\\lower16\\" + Widen(id) + L".dxil", out)) return true;
-    std::wstring dst = g_dir + L"cache\\lower16\\" + Widen(id) + L".dxil";
+    std::wstring dst = g_meshCache + L"\\lower16\\" + Widen(id) + L".dxil";
     if (ReadFileBytes(dst, out)) return true;
-    CreateDirectoryW((g_dir + L"cache\\lower16").c_str(), nullptr);
-    CreateDirectoryW((g_dir + L"dump\\lower16").c_str(), nullptr);
-    std::wstring src = g_dir + L"dump\\lower16\\" + Widen(id) + L".dxil";
+    CreateDirectoryW((g_meshCache + L"\\lower16").c_str(), nullptr);
+    CreateDirectoryW((g_meshDump + L"\\lower16").c_str(), nullptr);
+    std::wstring src = g_meshDump + L"\\lower16\\" + Widen(id) + L".dxil";
     WriteFileBytes(src, bc.pShaderBytecode, bc.BytecodeLength);
     ULONGLONG t0 = GetTickCount64();
     bool ok = RunConvertTool(L"--lower16 \"" + src + L"\" \"" + dst + L"\"", NORMAL_PRIORITY_CLASS) == 0 &&
@@ -1085,17 +1088,17 @@ static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
 static std::mutex g_optMu;
 static bool OptShader(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
     std::string id = ShaderId(bc);
-    std::wstring dst = g_dir + L"cache\\opt\\" + Widen(id) + L".dxil";
+    std::wstring dst = g_meshCache + L"\\opt\\" + Widen(id) + L".dxil";
     if (ReadFileBytes(dst, out)) return true;
     std::lock_guard<std::mutex> lk(g_optMu);
     if (ReadFileBytes(dst, out)) return true;
     static std::atomic<int> failures{0};
     if (failures.load() > 20 || !HaveConvExe()) return false;
-    CreateDirectoryW((g_dir + L"cache").c_str(), nullptr);
-    CreateDirectoryW((g_dir + L"cache\\opt").c_str(), nullptr);
-    CreateDirectoryW((g_dir + L"dump").c_str(), nullptr);
-    CreateDirectoryW((g_dir + L"dump\\opt").c_str(), nullptr);
-    std::wstring src = g_dir + L"dump\\opt\\" + Widen(id) + L".dxil";
+    CreateDirectoryW((g_meshCache).c_str(), nullptr);
+    CreateDirectoryW((g_meshCache + L"\\opt").c_str(), nullptr);
+    CreateDirectoryW((g_meshDump).c_str(), nullptr);
+    CreateDirectoryW((g_meshDump + L"\\opt").c_str(), nullptr);
+    std::wstring src = g_meshDump + L"\\opt\\" + Widen(id) + L".dxil";
     WriteFileBytes(src, bc.pShaderBytecode, bc.BytecodeLength);
     ULONGLONG t0 = GetTickCount64();
     bool ok = RunConvertTool(L"--opt \"" + src + L"\" \"" + dst + L"\"", NORMAL_PRIORITY_CLASS) == 0 &&
@@ -1143,8 +1146,10 @@ static void RequestConvert() {
     }).detach();
 }
 
+#include "incremental.h"
+
 static void DumpMeshPipeline(const StreamView& sv, const std::string& ms, const std::string& ps, const std::string& as) {
-    std::wstring dump = g_dir + L"dump\\";
+    std::wstring dump = g_meshDump + L"\\";
     auto save = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t, const std::string& id, const wchar_t* ext) {
         if (auto bc = sv.shader(t)) WriteFileBytes(dump + Widen(id) + ext, bc->pShaderBytecode, bc->BytecodeLength);
     };
@@ -1155,7 +1160,7 @@ static void DumpMeshPipeline(const StreamView& sv, const std::string& ms, const 
     if (as == "none" && GetFileAttributesW((g_dir + L"precache\\" + Widen(ms) + L".vs10.dxil").c_str()) != INVALID_FILE_ATTRIBUTES)
         return;
     std::string pair = ms + "_" + ps + (as != "none" ? "_" + as : "") + ".pair";
-    if (WriteFileBytes(dump + Widen(pair), "", 0)) RequestConvert();
+    if (WriteFileBytes(dump + Widen(pair), "", 0) && !incremental::enabled()) RequestConvert();
 }
 
 // Build the emulation pipelines for e from the cache. Returns false (with reason) if not possible yet.
@@ -1163,7 +1168,7 @@ static int PrepassBias(const EmuPso* e);
 static void BiasStream(std::vector<char>& buf, int bias);
 static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     std::vector<char> csBytes, vsBytes, metaBytes;
-    std::wstring cache = g_dir + L"cache\\";
+    std::wstring cache = g_meshCache + L"\\";
     if (e->amplification) { *why = "amplification shader"; return false; }
     std::wstring pair = cache + Widen(e->ms + "_" + e->ps), pre = g_dir + L"precache\\" + Widen(e->ms);
     bool precached = false;
@@ -1181,7 +1186,9 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     auto precacheFailed = [&] {
         if (!precached) return;
         e->noPrecache = true;
-        if (WriteFileBytes(g_dir + L"dump\\" + Widen(e->ms + "_" + e->ps) + L".pair", "", 0)) RequestConvert();
+        if (incremental::enabled()) {
+            incremental::forcePair(e->ms + "_" + e->ps);
+        } else if (WriteFileBytes(g_meshDump + L"\\" + Widen(e->ms + "_" + e->ps) + L".pair", "", 0)) RequestConvert();
     };
     RsInfo* ri = e->rs ? FindRs(e->rs) : nullptr;
     if (!ri || ri->emuUav < 0 || !ri->compute) { *why = "root signature has no emulation params"; return false; }
@@ -1301,7 +1308,7 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
         e->cornerNo = true;
         return false;
     }
-    std::wstring pair = g_dir + L"cache\\" + Widen(e->ms + "_" + e->ps);
+    std::wstring pair = g_meshCache + L"\\" + Widen(e->ms + "_" + e->ps);
     std::vector<char> vsBytes, metaBytes;
     if (!ReadFileBytes(pair + L".meta11", metaBytes) || !ReadFileBytes(pair + L".cv11.dxil", vsBytes)) {
         if (GetFileAttributesW((pair + L".cv11.no").c_str()) != INVALID_FILE_ATTRIBUTES) e->cornerNo = true;
@@ -1401,7 +1408,9 @@ static void BuildLater(EmuPso* e, bool corner) {
         }).detach();
     });
     {
+        incremental::DrawTimer wait;
         std::lock_guard<std::mutex> lk(g_buildMu);
+        wait.finish(true);
         g_buildQueue.emplace_back(e, corner);
     }
     g_buildCv.notify_one();
@@ -1417,6 +1426,7 @@ static bool CornerReady(EmuPso* e) {
     bool expected = false;
     if (!e->cornerBuilding.compare_exchange_strong(expected, true)) return false;
     e->cornerNextTry = now + 2000;
+    incremental::DrawTimer timer;
     if (g_syncBuild.load(std::memory_order_relaxed)) return LateCorner(e);
     BuildLater(e, true);
     return false;
@@ -1440,6 +1450,7 @@ static bool TryLateBuild(EmuPso* e) {
     bool expected = false;
     if (!e->building.compare_exchange_strong(expected, true)) return false;
     e->nextTry = now + 2000;
+    incremental::DrawTimer timer;
     if (g_syncBuild.load(std::memory_order_relaxed)) return LateEmu(e);
     BuildLater(e, false);
     return false;
@@ -1469,7 +1480,7 @@ static void ReportFailedShader(std::string& line, const char* stage, const D3D12
     char buf[160];
     snprintf(buf, sizeof(buf), " %s=%s(flags %llx)", stage, id.c_str(), (unsigned long long)ShaderFeatureFlags(*bc));
     line += buf;
-    std::wstring dir = g_dir + L"dump\\failed\\";
+    std::wstring dir = g_meshDump + L"\\failed\\";
     CreateDirectoryW(dir.c_str(), nullptr);
     WriteFileBytes(dir + Widen(id) + L"." + Widen(stage) + L".dxil", bc->pShaderBytecode, bc->BytecodeLength);
 }
@@ -1683,7 +1694,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
     e->ps = psBc ? ShaderId(*psBc) : "none";
     e->amplification = asBc != nullptr;
     std::string as = asBc ? ShaderId(*asBc) : "none";
-    DumpMeshPipeline(sv, e->ms, e->ps, as);
+    if (!incremental::enabled() || e->amplification) DumpMeshPipeline(sv, e->ms, e->ps, as);
     if (auto rsItem = sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)) {
         e->rs = ((const SubObj<ID3D12RootSignature*>*)rsItem->ptr)->inner;
         if (e->rs) e->rs->AddRef();  // kept for late builds
@@ -1723,6 +1734,8 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
     // A draw that still needs the pair (EmuReady) builds it then.
     bool corner = SUCCEEDED(hr) && g_corner.load() && BuildCorner(e, self);
     bool have = corner || (SUCCEEDED(hr) && BuildEmu(e, self, &why));
+    if (incremental::enabled() && !e->amplification)
+        incremental::dump(e->ms, e->ps, msBc, psBc, !have || (g_corner.load() && !corner && !e->cornerNo.load()));
     LOG_N(400, "mesh PSO ms=%s ps=%s as=%s -> %s%s %08x", e->ms.c_str(), e->ps.c_str(), as.c_str(),
           corner ? "corner" : have ? "emulated" : "null: ", why, hr);
     if (SUCCEEDED(hr) && out && *out) {
@@ -3432,7 +3445,10 @@ extern "C" HRESULT WINAPI Proxy_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE
     if (SUCCEEDED(hr) && out && *out) {
         HookDevice(*out);
         static std::once_flag once;
-        std::call_once(once, RequestConvert);  // convert anything dumped by earlier sessions
+        std::call_once(once, [] {
+            if (incremental::enabled()) incremental::start();
+            else RequestConvert();
+        });  // convert anything dumped by earlier sessions
     }
     return hr;
 }
@@ -3448,10 +3464,9 @@ static void Init(HMODULE self) {
     dir = dir.substr(0, dir.find_last_of(L"\\/") + 1) + L"meshemu\\";
     g_dir = dir;
     CreateDirectoryW(dir.c_str(), nullptr);
-    CreateDirectoryW((dir + L"dump").c_str(), nullptr);
-    CreateDirectoryW((dir + L"cache").c_str(), nullptr);
     g_log = _wfsopen((dir + L"meshemu.log").c_str(), L"w", _SH_DENYWR);
 
+    InitMeshPaths();
     wchar_t sys[MAX_PATH];
     GetSystemDirectoryW(sys, MAX_PATH);
     g_real = LoadLibraryW((std::wstring(sys) + L"\\d3d12.dll").c_str());
