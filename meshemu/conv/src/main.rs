@@ -2,6 +2,7 @@
 //! dxcompiler.dll next to it (and uses dxil.dll there if present).
 //!
 //!   meshemu-conv [convert] <dump dir> <cache dir>     convert.py's job: every dumped <ms>_<ps>.pair
+//!       (on three quarters of the processor's threads at most; MESHEMU_JOBS=<n> sets another number)
 //!   meshemu-conv --lower16 <in.dxil> <out.dxil>        convert.py --lower16
 //!   meshemu-conv --opt <in.dxil> <out.dxil>            rewrite what GTX 10-series GPUs run slowly (packed
 //!       8-bit dot products of the console's neural-network passes) as plain integer math
@@ -153,44 +154,71 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
     })
 }
 
-fn convert_main(dump: &Path, cache: &Path) -> Result<(), String> {
+/// Every dumped pair that `cache` does not hold yet, on `jobs` threads at most.
+fn convert_main(dump: &Path, cache: &Path, jobs: usize) -> Result<(), String> {
     fs::create_dir_all(cache).map_err(|e| e.to_string())?;
-    let dxc = Dxc::load(&exe_dir())?;
     let mut pairs: Vec<String> = fs::read_dir(dump).map_err(|e| format!("{}: {e}", dump.display()))?
         .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".pair").map(String::from))
         .collect();
     pairs.sort();
     // meshemu\corner.txt (next to tools\): the corner VS of each pair too (ABI v11).
     let corner = exe_dir().join("..").join("corner.txt").exists() || env_set("MESHEMU_CORNER");
-    let (mut ok, mut fail) = (0, 0);
-    for pair in pairs {
-        let parts: Vec<&str> = pair.split('_').collect();
-        if parts.len() > 2 {
-            println!("skip {pair}: amplification shader");
-            fail += 1;
-            continue;
-        }
-        match guarded(|| convert_pair(&dxc, dump, cache, parts[0], parts[1])) {
-            Ok(line) => {
-                if !line.is_empty() {
-                    println!("{line}");
-                }
-                ok += 1;
-                if corner {
-                    match guarded(|| corner_pair(&dxc, dump, cache, cache, parts[0], parts[1])) {
-                        Ok(line) if line.is_empty() => {}
-                        Ok(line) => println!("{line}"),
-                        Err(e) => println!("FAIL corner {pair}: {e}"),
+    // The proxy starts the converter again for every few new pairs while the game is played: no more threads than
+    // there are pairs to make, so that only the first, long run takes most of the processor.
+    let have: std::collections::HashSet<String> = fs::read_dir(cache).map_err(|e| format!("{}: {e}", cache.display()))?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    let has = |pair: &str, ext: &str| have.contains(&format!("{pair}{ext}"));
+    let missing = pairs.iter()
+        .filter(|p| !has(p, ".vs10.dxil") || (corner && !has(p, ".meta11") && !has(p, ".cv11.no")))
+        .count();
+    let next = AtomicUsize::new(0);
+    let (ok, fail) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let load_err = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..jobs.min(missing).max(1) {
+            s.spawn(|| {
+                let dxc = match Dxc::load(&exe_dir()) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        *load_err.lock().unwrap() = Some(e);
+                        return;
+                    }
+                };
+                while let Some(pair) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let parts: Vec<&str> = pair.split('_').collect();
+                    if parts.len() > 2 {
+                        println!("skip {pair}: amplification shader");
+                        fail.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    match guarded(|| convert_pair(&dxc, dump, cache, parts[0], parts[1])) {
+                        Ok(line) => {
+                            if !line.is_empty() {
+                                println!("{line}");
+                            }
+                            ok.fetch_add(1, Ordering::Relaxed);
+                            if corner {
+                                match guarded(|| corner_pair(&dxc, dump, cache, cache, parts[0], parts[1])) {
+                                    Ok(line) if line.is_empty() => {}
+                                    Ok(line) => println!("{line}"),
+                                    Err(e) => println!("FAIL corner {pair}: {e}"),
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            println!("FAIL {pair}: {e}");
+                            fail.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                println!("FAIL {pair}: {e}");
-                fail += 1;
-            }
+            });
         }
+    });
+    if let Some(e) = load_err.into_inner().unwrap() {
+        return Err(e);
     }
-    println!("{ok} converted, {fail} failed");
+    println!("{} converted, {} failed", ok.into_inner(), fail.into_inner());
     Ok(())
 }
 
@@ -696,7 +724,12 @@ fn main() {
             }
             if bad { Err(usage.to_string()) } else { all_main(Path::new(dump), Path::new(out), jobs, limit) }
         }
-        ["convert", dump, cache] | [dump, cache] => convert_main(Path::new(dump), Path::new(cache)),
+        ["convert", dump, cache] | [dump, cache] => {
+            // Three quarters of the threads: the game runs meanwhile. MESHEMU_JOBS sets another number.
+            let jobs = std::env::var("MESHEMU_JOBS").ok().and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() * 3 / 4));
+            convert_main(Path::new(dump), Path::new(cache), jobs)
+        }
         _ => Err(usage.to_string()),
     };
     if let Err(e) = r {
