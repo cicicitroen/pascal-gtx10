@@ -272,6 +272,45 @@ fn recent(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Reso
     live.iter().map(|c| (c.id(), c.buffer.clone())).collect()
 }
 
+/// A batch keeps insertion order for GPU slots. Look only in the matching
+/// bucket, comparing the full (source, word, vertices) key on collisions.
+/// Links are one-based so slot 255 is distinct from an empty bucket.
+struct JobIndex {
+    heads: [u16; 64],
+    entries: Vec<((u32, u32, u32), u16)>,
+}
+
+impl JobIndex {
+    fn new() -> Self {
+        const { assert!(JOBS <= u16::MAX as u32) };
+        Self { heads: [0; 64], entries: Vec::with_capacity(32) }
+    }
+
+    /// Return the slot and whether its upload record still needs writing.
+    fn slot(&mut self, key: (u32, u32, u32)) -> Option<(usize, bool)> {
+        let (source, word, vertices) = key;
+        // Use high product bits so aligned and regularly spaced records spread out.
+        let hash = (word ^ source.rotate_left(16) ^ vertices.rotate_left(8)).wrapping_mul(0x9e37_79b9);
+        let head = &mut self.heads[(hash >> 26) as usize];
+        let mut link = *head;
+        while link != 0 {
+            let i = usize::from(link) - 1;
+            let (other, previous) = self.entries[i];
+            if other == key {
+                return Some((i, false));
+            }
+            link = previous;
+        }
+        let i = self.entries.len();
+        if i == JOBS as usize {
+            return None;
+        }
+        self.entries.push((key, *head));
+        *head = i as u16 + 1;
+        Some((i, true))
+    }
+}
+
 /// The records converted by one pass: its table in upload memory, which the
 /// CPU goes on filling while the list is recorded (the pass is as wide as
 /// the table, its threads past the count do nothing), and where the
@@ -285,8 +324,7 @@ pub(crate) struct Batch {
     base: u64,
     /// The host copies the pass reads, by number (0: none).
     sources: [u64; SOURCES],
-    /// The jobs so far: (source, word, vertices).
-    known: Vec<(u32, u32, u32)>,
+    known: JobIndex,
 }
 
 // SAFETY: the table is the list's own upload memory; D3D12 objects are
@@ -349,7 +387,7 @@ impl Batch {
                 "corner draws: indirect mesh records converted on the card, one wait a pass"
             );
         }
-        Some(Batch { table: jobs as usize, scratch, base, sources: ids, known: Vec::with_capacity(32) })
+        Some(Batch { table: jobs as usize, scratch, base, sources: ids, known: JobIndex::new() })
     }
 
     /// Where, in [`Batch::scratch`], the draw record of the mesh record at
@@ -361,17 +399,12 @@ impl Batch {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let word = u32::try_from(offset / 4).ok().filter(|_| offset.is_multiple_of(4))?;
         word.checked_add(3)?;
-        let key = (source, word, vertices);
-        let place = |i: usize| self.base + i as u64 * u64::from(SLOT);
-        if let Some(i) = self.known.iter().position(|k| *k == key) {
-            return Some(place(i));
+        let (i, fresh) = self.known.slot((source, word, vertices))?;
+        let place = self.base + i as u64 * u64::from(SLOT);
+        if !fresh {
+            return Some(place);
         }
-        let i = self.known.len();
-        if i == JOBS as usize {
-            return None;
-        }
-        let out_word = u32::try_from(i as u64 * u64::from(SLOT) / 4).ok()?;
-        self.known.push(key);
+        let out_word = i as u32 * (SLOT / 4);
         let table = self.table as *mut u32;
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it
         // ([`Batch::open`]).
@@ -383,13 +416,29 @@ impl Batch {
             to.add(3).write_volatile(vertices);
             table.write_volatile(i as u32 + 1);
         }
-        Some(place(i))
+        Some(place)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{JOBS, PASCAL_HANGS, SLOT, TABLE};
+
+    #[test]
+    fn corner_slots_keep_full_keys_and_reuse_even_when_full() {
+        let mut index = super::JobIndex::new();
+        let key = |i: u32| (i % 4, (i / 8) * 16, 3 + (i / 4) % 2);
+        for i in 0..JOBS {
+            assert_eq!(index.slot(key(i)), Some((i as usize, true)));
+            assert_eq!(index.slot(key(0)), Some((0, false)));
+        }
+        assert_eq!(index.slot(key(JOBS)), None);
+        for i in (0..JOBS).rev() {
+            assert_eq!(index.slot(key(i)), Some((i as usize, false)));
+        }
+        assert_eq!(index.slot(key(JOBS)), None);
+        assert_eq!(super::JobIndex::new().slot(key(JOBS)), Some((0, true)));
+    }
 
     #[test]
     fn the_hangs_are_shader_hashes() {
